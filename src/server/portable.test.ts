@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import { createLogger } from "clerc";
 import { describe, expect, it, vi } from "vitest";
 
 import manifest from "../../package.json" with { type: "json" };
@@ -19,6 +20,8 @@ import {
   filterReachableFromBuiltOutputs,
   groupByDependencyOrder,
   parseNixBuildTraceInfoJson,
+  runBoundedCommand,
+  runPush,
 } from "../cli/push.ts";
 import { resolveEnvWithFiles, startNodeServer } from "../entry/node.ts";
 import { createWebApp } from "../entry/web.ts";
@@ -41,6 +44,7 @@ import {
   OciClient,
   OciHttpError,
 } from "../shared/oci.ts";
+import type { CommitRequest } from "../shared/protocol.ts";
 import { createApp, isDatabaseOverloadedError } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { openLibsql, resolveLibsqlEndpoint } from "./db/libsql.ts";
@@ -2278,6 +2282,37 @@ describe("portable Firn server & database adapters", () => {
         await expect(retryPromise).resolves.toMatchObject({ status: 200 });
         expect(netCalls).toBe(3);
 
+        for (const mode of ["status", "network"] as const) {
+          let calls = 0;
+          const controller = new AbortController();
+          const abortErr = new Error(`abort-${mode}`);
+          vi.stubGlobal("fetch", async () => {
+            calls += 1;
+            if (mode === "network") {
+              throw new TypeError("fetch failed");
+            }
+
+            return new Response("wait", {
+              status: 429,
+              headers: { "Retry-After": "60" },
+            });
+          });
+          const abortedPromise = fetchWithRetry("https://retry.mock/abort", {
+            signal: controller.signal,
+          });
+          for (let i = 0; i < 20 && vi.getTimerCount() === 0; i += 1) {
+            await Promise.resolve();
+          }
+
+          expect(vi.getTimerCount()).toBe(1);
+
+          controller.abort(abortErr);
+
+          await expect(abortedPromise).rejects.toBe(abortErr);
+          expect(calls).toBe(1);
+          expect(vi.getTimerCount()).toBe(0);
+        }
+
         // #putBlob cancels session on retryable PUT status, non-retryable PUT status, and fetch throw
         for (const [mode, expectError, minDeletes, minPuts] of [
           ["retryable", false, 1, 2],
@@ -3175,6 +3210,188 @@ describe("portable Firn server & database adapters", () => {
       ).resolves.toBeNull();
     } finally {
       db.close();
+    }
+  });
+
+  it("bounds stdout in runBoundedCommand and chunks overflow build traces in runPush", async () => {
+    await expect(
+      runBoundedCommand(
+        process.execPath,
+        ["-e", "process.stdout.write('hello')"],
+        "test-nix",
+        1024,
+      ),
+    ).resolves.toBe("hello");
+    await expect(
+      runBoundedCommand(
+        process.execPath,
+        ["-e", "process.stdout.write('x'.repeat(4096))"],
+        "test-nix",
+        1024,
+      ),
+    ).rejects.toThrow("test-nix stdout exceeded 1024 bytes");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "firn-push-test-"));
+    const binDir = path.join(tmpDir, "bin");
+    fs.mkdirSync(binDir);
+
+    const outHash = "a".repeat(32);
+    const outPath = `/nix/store/${outHash}-ca-out`;
+    const drvPath = `/nix/store/${"0".repeat(32)}-ca-root.drv`;
+    const traces = Array.from({ length: 205 }, (_, i) => ({
+      key: {
+        drvPath: `${String(i).padStart(32, "0")}-trace-${i}.drv`,
+        outputName: "out",
+      },
+      value: { outPath, signatures: [] },
+    }));
+    const pathInfoFile = path.join(tmpDir, "path-info.json");
+    fs.writeFileSync(
+      pathInfoFile,
+      JSON.stringify([
+        {
+          path: outPath,
+          narSize: 4,
+          deriver: null,
+          ca: null,
+          references: [],
+          signatures: [],
+        },
+      ]),
+    );
+    fs.writeFileSync(path.join(tmpDir, "traces.json"), JSON.stringify(traces));
+    const fakeNixPath = path.join(binDir, "nix");
+    fs.writeFileSync(
+      fakeNixPath,
+      [
+        "#!/bin/sh",
+        'dir="$(dirname "$0")"',
+        'if [ "$1" = "path-info" ]; then',
+        '  cat "$dir/../path-info.json"',
+        "else",
+        '  cat "$dir/../traces.json"',
+        "fi",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const fakeNixStorePath = path.join(binDir, "nix-store");
+    fs.writeFileSync(fakeNixStorePath, "#!/bin/sh\nprintf 'data'\n", {
+      mode: 0o755,
+    });
+
+    const originalPath = process.env.PATH;
+    const originalFetch = globalThis.fetch;
+    const realRealpathSync = fs.realpathSync;
+    const realLstatSync = fs.lstatSync;
+    const dummyStats = realLstatSync(pathInfoFile);
+    const realpathSpy = vi
+      .spyOn(fs, "realpathSync")
+      .mockImplementation((target, options) =>
+        target === "/nix/store"
+          ? "/nix/store"
+          : realRealpathSync(target, options),
+      );
+    const lstatSpy = vi
+      .spyOn(fs, "lstatSync")
+      .mockImplementation((target: fs.PathLike, options?: fs.StatOptions) =>
+        target === drvPath ? dummyStats : realLstatSync(target, options),
+      );
+
+    const commitBodies: CommitRequest[] = [];
+    let uploadSeq = 0;
+
+    try {
+      process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ""}`;
+      vi.stubGlobal(
+        "fetch",
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const req = new Request(input, init);
+          const url = new URL(req.url);
+          if (
+            req.method === "POST" &&
+            url.pathname === "/api/v1/uploads/plan"
+          ) {
+            return Response.json({
+              owner: "so1ve",
+              scope: MAIN_SCOPE,
+              registry: "https://ghcr.mock",
+              ghcr_repository: "so1ve/demo",
+              ghcr_token: "push-tok",
+              missing: [outHash],
+              missing_build_traces: traces.map((trace) => ({
+                drv_path: trace.key.drvPath,
+                output_name: trace.key.outputName,
+              })),
+            });
+          }
+          if (
+            req.method === "POST" &&
+            url.pathname === "/api/v1/uploads/commit"
+          ) {
+            const body = await req.json<CommitRequest>();
+            commitBodies.push(body);
+
+            return Response.json({
+              owner: "so1ve",
+              scope: MAIN_SCOPE,
+              committed: body.entries.length,
+              committed_build_traces: body.build_traces?.length ?? 0,
+            });
+          }
+          if (url.origin === "https://ghcr.mock") {
+            if (req.method === "HEAD") {
+              return new Response(null, { status: 404 });
+            }
+            if (req.method === "POST" && url.pathname.endsWith("/uploads/")) {
+              uploadSeq += 1;
+
+              return new Response(null, {
+                status: 202,
+                headers: {
+                  Location: `/v2/so1ve/demo/blobs/uploads/u-${uploadSeq}`,
+                },
+              });
+            }
+            if (req.method === "PUT" && url.pathname.includes("/uploads/")) {
+              return new Response(null, { status: 201 });
+            }
+            if (req.method === "PUT" && url.pathname.includes("/manifests/")) {
+              return new Response(null, {
+                status: 201,
+                headers: {
+                  "docker-content-digest": `sha256:${"1".repeat(64)}`,
+                },
+              });
+            }
+          }
+
+          throw new Error(`unexpected ${req.method} ${req.url}`);
+        },
+      );
+
+      await runPush({
+        server: "https://cache.local",
+        owner: "so1ve",
+        token: "tok",
+        skipSignedBy: [],
+        jobs: 1,
+        zstdLevel: 1,
+        paths: [drvPath],
+        log: createLogger({ level: "silent" }),
+      });
+
+      expect(commitBodies).toHaveLength(2);
+      expect(commitBodies[0].entries).toHaveLength(1);
+      expect(commitBodies[0].build_traces).toHaveLength(200);
+      expect(commitBodies[1].entries).toHaveLength(0);
+      expect(commitBodies[1].build_traces).toHaveLength(5);
+    } finally {
+      realpathSpy.mockRestore();
+      lstatSpy.mockRestore();
+      process.env.PATH = originalPath;
+      globalThis.fetch = originalFetch;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

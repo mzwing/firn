@@ -51,12 +51,32 @@ const baseRetryDelayMs = 200;
 const maxRetryDelayMs = 15_000;
 const maxRetryAfterMs = 120_000;
 const maxStderrBytes = 8192;
+const maxNixStdoutBytes = 64 * 1024 * 1024;
 const killEscalationMs = 5000;
 const retryableStatuses = new Set([408, 429, 500, 502, 503, 504]);
 const storePrefix = "/nix/store/";
 
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+const abortReason = (signal: AbortSignal): unknown =>
+  signal.reason ?? new DOMException("This operation was aborted", "AbortError");
+
+function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(abortReason(signal));
+  }
+
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>;
+    function onAbort() {
+      clearTimeout(timer);
+      reject(abortReason(signal!));
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 const isAbortError = (error: unknown): boolean =>
   error instanceof Error && error.name === "AbortError";
@@ -97,7 +117,7 @@ export async function fetchWithRetry(
       ) {
         throw error;
       }
-      await sleep(backoffDelayMs(attempt));
+      await sleep(backoffDelayMs(attempt), requestInit.signal);
 
       continue;
     }
@@ -105,7 +125,7 @@ export async function fetchWithRetry(
       return response;
     }
     await response.body?.cancel();
-    await sleep(parseRetryDelayMs(response, attempt));
+    await sleep(parseRetryDelayMs(response, attempt), requestInit.signal);
   }
 }
 
@@ -840,11 +860,13 @@ function createMemoizedDeriverReader(): (
   };
 }
 
-async function runNixCommand(
+export async function runBoundedCommand(
+  command: string,
   args: readonly string[],
   label: string,
+  maxStdoutBytes: number = maxNixStdoutBytes,
 ): Promise<string> {
-  const child = spawn("nix", [...args], {
+  const child = spawn(command, [...args], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";
@@ -852,10 +874,17 @@ async function runNixCommand(
     stderr = appendBoundedStderr(stderr, chunk);
   });
 
+  let overflowError: Error | null = null;
   const chunks: Buffer[] = [];
+  let stdoutBytes = 0;
   const childDone = new Promise<void>((resolve, reject) => {
     child.on("error", reject);
     child.on("close", (code, exitSignal) => {
+      if (overflowError) {
+        reject(overflowError);
+
+        return;
+      }
       if (code === 0) {
         resolve();
       } else {
@@ -868,12 +897,25 @@ async function runNixCommand(
   childDone.catch(() => {});
 
   for await (const chunk of child.stdout as AsyncIterable<Buffer>) {
+    stdoutBytes += chunk.byteLength;
+    if (stdoutBytes > maxStdoutBytes) {
+      overflowError = new Error(
+        `${label} stdout exceeded ${maxStdoutBytes} bytes`,
+      );
+      child.kill("SIGKILL");
+      child.stdout.destroy();
+
+      break;
+    }
     chunks.push(chunk);
   }
   await childDone;
 
-  return Buffer.concat(chunks).toString("utf8");
+  return Buffer.concat(chunks, stdoutBytes).toString("utf8");
 }
+
+const runNixCommand = (args: readonly string[], label: string) =>
+  runBoundedCommand("nix", args, label);
 
 async function queryNixPathInfo(
   paths: readonly string[],
@@ -1277,10 +1319,12 @@ export async function runPush(options: PushOptions): Promise<void> {
     return;
   }
 
-  if (plan.missing.length === 0) {
-    let committedTraces = 0;
-    for (let i = 0; i < missingTraces.length; i += commitBuildTraceBatchSize) {
-      const traceSlice = missingTraces.slice(i, i + commitBuildTraceBatchSize);
+  async function commitTraceOnlyChunks(
+    traces: readonly NixBuildTraceInfo[],
+  ): Promise<number> {
+    let committedCount = 0;
+    for (let i = 0; i < traces.length; i += commitBuildTraceBatchSize) {
+      const traceSlice = traces.slice(i, i + commitBuildTraceBatchSize);
       const committed = await postJson<CommitResponse>(
         `${serverUrl}/api/v1/uploads/commit`,
         auth.getBearer,
@@ -1290,8 +1334,14 @@ export async function runPush(options: PushOptions): Promise<void> {
           build_traces: traceSlice.map(toCommitBuildTrace),
         } satisfies CommitRequest,
       );
-      committedTraces += committed.committed_build_traces ?? traceSlice.length;
+      committedCount += committed.committed_build_traces ?? traceSlice.length;
     }
+
+    return committedCount;
+  }
+
+  if (plan.missing.length === 0) {
+    const committedTraces = await commitTraceOnlyChunks(missingTraces);
 
     log.success(
       `Committed ${theme.bold(String(committedTraces))} build traces ${theme.muted(`(early cutoff, 0 NARs uploaded in ${formatDurationMs(Date.now() - startedAt)})`)} to ${theme.accent(serverUrl)} ${theme.muted(`(scope=${plan.scope}, owner=${plan.owner})`)}`,
@@ -1394,22 +1444,28 @@ export async function runPush(options: PushOptions): Promise<void> {
     );
 
     const batchTraces = traceBatches[batchIdx];
+    const initialTraces = batchTraces.slice(0, commitBuildTraceBatchSize);
+    const overflowTraces = batchTraces.slice(commitBuildTraceBatchSize);
     const committed = await postJson<CommitResponse>(
       `${serverUrl}/api/v1/uploads/commit`,
       auth.getBearer,
       {
         owner: options.owner,
         entries,
-        ...(batchTraces.length > 0
-          ? { build_traces: batchTraces.map(toCommitBuildTrace) }
+        ...(initialTraces.length > 0
+          ? { build_traces: initialTraces.map(toCommitBuildTrace) }
           : {}),
       } satisfies CommitRequest,
     );
+    const overflowCommittedTraces = await commitTraceOnlyChunks(overflowTraces);
+    const waveCommittedTraces =
+      (committed.committed_build_traces ?? initialTraces.length) +
+      overflowCommittedTraces;
     totalCommitted += committed.committed;
-    totalCommittedTraces += committed.committed_build_traces ?? 0;
+    totalCommittedTraces += waveCommittedTraces;
     if (batches.length > 1) {
       uploadEntry.line(
-        `Committed batch ${batchIndex}/${batches.length} (${committed.committed} paths${batchTraces.length > 0 ? `, ${batchTraces.length} traces` : ""})`,
+        `Committed batch ${batchIndex}/${batches.length} (${committed.committed} paths${batchTraces.length > 0 ? `, ${waveCommittedTraces} traces` : ""})`,
       );
     }
   }

@@ -810,9 +810,10 @@ export async function runGc(
       ? await getGcScheduleState(db)
       : { lastMainLruAt: 0, lastOrphanSweepAt: 0 };
   const runMainLru =
-    dryRun ||
-    maintenanceInterval <= 0 ||
-    now - schedule.lastMainLruAt >= maintenanceInterval;
+    config.gc.mainLruDays > 0 &&
+    (dryRun ||
+      maintenanceInterval <= 0 ||
+      now - schedule.lastMainLruAt >= maintenanceInterval);
   const runOrphanSweep =
     !dryRun &&
     (maintenanceInterval <= 0 ||
@@ -849,25 +850,27 @@ export async function runGc(
     ? []
     : undefined;
 
-  try {
-    const expiredPr = await evictExpiredPrScopesWithTraces(
-      db,
-      now - config.gc.prTtlDays * SECONDS_PER_DAY,
-      dryRun,
-      evictedPaths,
-      evictedTraces,
-    );
-    report.pr_paths_removed = expiredPr.pathsRemoved;
-    report.pr_build_traces_removed = expiredPr.buildTracesRemoved;
-  } catch (error) {
-    if (dryRun) {
-      throw error;
+  if (config.gc.prTtlDays > 0) {
+    try {
+      const expiredPr = await evictExpiredPrScopesWithTraces(
+        db,
+        now - config.gc.prTtlDays * SECONDS_PER_DAY,
+        dryRun,
+        evictedPaths,
+        evictedTraces,
+      );
+      report.pr_paths_removed = expiredPr.pathsRemoved;
+      report.pr_build_traces_removed = expiredPr.buildTracesRemoved;
+    } catch (error) {
+      if (dryRun) {
+        throw error;
+      }
+      const detail = errorMessage(error);
+      recordError(state, detail);
+      log.error("expired PR scope eviction failed; continuing GC", {
+        error: detail,
+      });
     }
-    const detail = errorMessage(error);
-    recordError(state, detail);
-    log.error("expired PR scope eviction failed; continuing GC", {
-      error: detail,
-    });
   }
 
   if (runMainLru) {
@@ -880,7 +883,7 @@ export async function runGc(
         evictedPaths,
       );
       report.main_paths_removed = mainPathsResult.removed;
-      if (config.gc.mainLruDays > 0 && !mainPathsResult.aborted) {
+      if (!mainPathsResult.aborted) {
         report.main_build_traces_removed = await evictStaleMainBuildTraces(
           db,
           mainCutoff,

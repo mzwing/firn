@@ -3799,7 +3799,7 @@ describe("firn worker", () => {
     ).toBe(200);
   });
 
-  it("invalidates edge-cached .doi entries on overwrite, PR delete, path delete, and GC, and skips main trace LRU when mainLruDays is 0", async () => {
+  it("invalidates edge-cached .doi entries on overwrite, PR delete, path delete, and GC, and skips PR TTL and main LRU when disabled", async () => {
     const db = d1Adapter(testEnv.DB);
     const mainJwt = await issueOidcJwt({});
     const hashA = "11111111111111111111111111111111";
@@ -4022,9 +4022,43 @@ describe("firn worker", () => {
       deleteSpy.mockRestore();
     }
 
-    // 4. mainLruDays === 0 skips evictStaleMainBuildTraces
+    // 4. prTtlDays <= 0 and mainLruDays <= 0 skip PR TTL and main LRU eviction
+    const skipPrJwt = await issueOidcJwt({
+      ref: "refs/pull/83/merge",
+      event_name: "pull_request",
+    });
+    const skipPrHash = "77777777777777777777777777777777";
+    const skipPrPath = `/nix/store/${skipPrHash}-skip-pr`;
+    const skipPrDrv = `${"9".repeat(32)}-skip-pr.drv`;
+    const staleMainStoreHash = "88888888888888888888888888888888";
+    const staleMainStorePath = `/nix/store/${staleMainStoreHash}-skip-main-path`;
     const staleMainDrv = `${"f".repeat(32)}-skip-lru.drv`;
     const staleMainPath = `/nix/store/${"6".repeat(32)}-skip-lru`;
+
+    await uploadAndCommit(
+      skipPrJwt,
+      "so1ve/latchshot-cache",
+      skipPrPath,
+      "skip-pr",
+    );
+
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", skipPrJwt, {
+          entries: [],
+          build_traces: [
+            { drv_path: skipPrDrv, output_name: "out", out_path: skipPrPath },
+          ],
+        } satisfies CommitRequest)
+      ).status,
+    ).toBe(200);
+
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/latchshot-cache",
+      staleMainStorePath,
+      "skip-main-path",
+    );
 
     expect(
       (
@@ -4041,6 +4075,11 @@ describe("firn worker", () => {
       ).status,
     ).toBe(200);
 
+    await db.run("UPDATE pr_scopes SET updated_at = 100 WHERE pr_number = 83");
+    await db.run(
+      "UPDATE store_paths SET last_accessed_at = 100 WHERE store_hash = ?1",
+      [staleMainStoreHash],
+    );
     await db.run(
       "UPDATE build_traces SET last_accessed_at = 100 WHERE drv_path = ?1",
       [staleMainDrv],
@@ -4049,11 +4088,27 @@ describe("firn worker", () => {
     const loaded = await loadConfig(testEnv);
     const skipReport = await runGc(
       db,
-      { ...loaded, gc: { ...loaded.gc, mainLruDays: 0 } },
+      { ...loaded, gc: { ...loaded.gc, prTtlDays: 0, mainLruDays: 0 } },
       false,
     );
 
+    expect(skipReport.pr_paths_removed).toBe(0);
+    expect(skipReport.pr_build_traces_removed).toBe(0);
+    expect(skipReport.main_paths_removed).toBe(0);
     expect(skipReport.main_build_traces_removed).toBe(0);
+    expect(
+      (await callWorker(`/pr/so1ve/latchshot/83/${skipPrHash}.narinfo`)).status,
+    ).toBe(200);
+    expect(
+      (
+        await callWorker(
+          `/pr/so1ve/latchshot/83/build-trace-v2/${skipPrDrv}/out.doi`,
+        )
+      ).status,
+    ).toBe(200);
+    expect((await callWorker(`/${staleMainStoreHash}.narinfo`)).status).toBe(
+      200,
+    );
     expect(
       (await callWorker(`/build-trace-v2/${staleMainDrv}/out.doi`)).status,
     ).toBe(200);
