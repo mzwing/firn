@@ -1019,9 +1019,10 @@ function addAutoDrvQuery(
 function collectClosureFromKnown(
   rootPath: string,
   knownInfoByPath: ReadonlyMap<string, NixPathInfo>,
+  existingPaths: ReadonlyMap<string, NixPathInfo>,
 ): NixPathInfo[] {
   const root = knownInfoByPath.get(rootPath);
-  if (!root) {
+  if (!root || existingPaths.has(root.path)) {
     return [];
   }
   const visited = new Set<string>([root.path]);
@@ -1029,7 +1030,7 @@ function collectClosureFromKnown(
   for (const current of result) {
     for (const ref of current.references) {
       const refPath = `${storePrefix}${ref}`;
-      if (!visited.has(refPath)) {
+      if (!visited.has(refPath) && !existingPaths.has(refPath)) {
         const dep = knownInfoByPath.get(refPath);
         if (dep) {
           visited.add(refPath);
@@ -1082,21 +1083,72 @@ async function discoverCaArtifacts(
 
   const knownInfoByPath = new Map(rawClosure.map((item) => [item.path, item]));
   const candidateByPath = new Map(closure.map((item) => [item.path, item]));
-  const visitedDrvs = new Set<string>();
-  const knownCaSrcs = new Set<string>();
+  const visitedPaths = new Set<string>();
+  const caDependentPaths = new Set<string>();
   const inspectedSrcs = new Set<string>();
+  const reverseEdges = new Map<string, Set<string>>();
 
-  while (frontier.length > 0) {
-    const waveSrcParents = new Map<string, Set<string>>();
-    for (const { item, drv } of frontier) {
-      const parentDrvBase = drvPathBasename(item.deriver!);
-      if (visitedDrvs.has(parentDrvBase)) {
+  function addReverseEdge(src: string, parentPath: string): void {
+    let parents = reverseEdges.get(src);
+    if (!parents) {
+      parents = new Set();
+      reverseEdges.set(src, parents);
+    }
+    parents.add(parentPath);
+  }
+
+  // Back-propagate from CA inputs so intermediate resolved deferred-IA outputs are uploaded too
+  function markCaDependent(startPath: string): void {
+    const stack = [startPath];
+    while (stack.length > 0) {
+      const currentPath = stack.pop()!;
+      if (caDependentPaths.has(currentPath)) {
         continue;
       }
-      visitedDrvs.add(parentDrvBase);
+      caDependentPaths.add(currentPath);
+      const currentInfo = knownInfoByPath.get(currentPath);
+      if (!currentInfo) {
+        continue;
+      }
+      if (!candidateByPath.has(currentPath)) {
+        for (const dep of collectClosureFromKnown(
+          currentPath,
+          knownInfoByPath,
+          candidateByPath,
+        )) {
+          candidateByPath.set(dep.path, dep);
+        }
+      }
+      if (currentInfo.deriver) {
+        const currentDrv = readDeriver(currentInfo.deriver);
+        if (isCaDerivationOutput(currentInfo, currentDrv)) {
+          addAutoDrvQuery(
+            autoDrvQueries,
+            currentInfo.deriver,
+            explicitDrvBasenames,
+          );
+        }
+      }
+      const parents = reverseEdges.get(currentPath);
+      if (parents) {
+        for (const parentPath of parents) {
+          stack.push(parentPath);
+        }
+      }
+    }
+  }
+
+  while (frontier.length > 0) {
+    const waveSrcs = new Set<string>();
+    for (const { item, drv } of frontier) {
+      if (visitedPaths.has(item.path)) {
+        continue;
+      }
+      visitedPaths.add(item.path);
 
       if (isCaDerivationOutput(item, drv)) {
-        addAutoDrvQuery(autoDrvQueries, parentDrvBase, explicitDrvBasenames);
+        caDependentPaths.add(item.path);
+        addAutoDrvQuery(autoDrvQueries, item.deriver!, explicitDrvBasenames);
       }
       if (drv.hasInputDrvs) {
         continue;
@@ -1105,21 +1157,17 @@ async function discoverCaArtifacts(
         if (src.endsWith(".drv")) {
           continue;
         }
-        if (knownCaSrcs.has(src)) {
-          addAutoDrvQuery(autoDrvQueries, parentDrvBase, explicitDrvBasenames);
+        if (caDependentPaths.has(src)) {
+          markCaDependent(item.path);
 
           continue;
         }
-        let parents = waveSrcParents.get(src);
-        if (!parents) {
-          parents = new Set();
-          waveSrcParents.set(src, parents);
-        }
-        parents.add(parentDrvBase);
+        addReverseEdge(src, item.path);
+        waveSrcs.add(src);
       }
     }
 
-    const unseenExisting = [...waveSrcParents.keys()].filter((src) => {
+    const unseenExisting = [...waveSrcs].filter((src) => {
       if (inspectedSrcs.has(src)) {
         return false;
       }
@@ -1135,7 +1183,7 @@ async function discoverCaArtifacts(
 
     const nextFrontier: { item: NixPathInfo; drv: ParsedDerivationHeader }[] =
       [];
-    for (const [src, parentDrvBases] of waveSrcParents) {
+    for (const src of waveSrcs) {
       const srcInfo = knownInfoByPath.get(src);
       if (!srcInfo?.deriver) {
         continue;
@@ -1146,21 +1194,9 @@ async function discoverCaArtifacts(
       }
 
       if (isCaDerivationOutput(srcInfo, srcDrv)) {
-        knownCaSrcs.add(src);
-        for (const dep of collectClosureFromKnown(
-          srcInfo.path,
-          knownInfoByPath,
-        )) {
-          candidateByPath.set(dep.path, dep);
-        }
-        addAutoDrvQuery(autoDrvQueries, srcInfo.deriver, explicitDrvBasenames);
-        for (const parentDrvBase of parentDrvBases) {
-          addAutoDrvQuery(autoDrvQueries, parentDrvBase, explicitDrvBasenames);
-        }
+        markCaDependent(srcInfo.path);
       }
-
-      const srcDrvBase = drvPathBasename(srcInfo.deriver);
-      if (!srcDrv.hasInputDrvs && !visitedDrvs.has(srcDrvBase)) {
+      if (!srcDrv.hasInputDrvs && !visitedPaths.has(srcInfo.path)) {
         nextFrontier.push({ item: srcInfo, drv: srcDrv });
       }
     }
@@ -1195,6 +1231,10 @@ export async function runPush(options: PushOptions): Promise<void> {
     inputs.drvQueries,
     false,
   );
+  // Track resolved derivers from explicit queries so multi-output selections stay scoped
+  for (const trace of explicitDrvResult.traces) {
+    inputs.explicitDrvBasenames.add(trace.drvBasename);
+  }
   const initialStorePaths = [
     ...new Set([
       ...inputs.storePaths,
