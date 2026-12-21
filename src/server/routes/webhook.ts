@@ -2,6 +2,7 @@ import type { Context } from "hono";
 
 import { errorMessage } from "../../shared/format.ts";
 import type { AppBindings } from "../app.ts";
+import type { ScopedBuildTraceKey } from "../db.ts";
 import { deletePrScope } from "../db.ts";
 import { verifyWebhookSignature } from "../github.ts";
 import { log } from "../log.ts";
@@ -68,13 +69,15 @@ export async function handleWebhook(
 
     const owner = config.ownersByGithubId.get(ownerId);
     if (owner) {
+      const removedTraces: ScopedBuildTraceKey[] = [];
       const removed = await deletePrScope(
         c.get("db"),
         owner.name,
         repoName,
         prNumber,
+        removedTraces,
       );
-      invalidateNarInfoCache(c, removed);
+      invalidateNarInfoCache(c, [...removed, ...removedTraces]);
       log.info("cleaned PR overlay on pull_request closed webhook", {
         owner: owner.name,
         repo: repoName,

@@ -8,20 +8,33 @@ import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 
 import manifest from "../../package.json" with { type: "json" };
+import {
+  hasFloatingCaOutput,
+  isFixedOutputDerivation,
+  parseDerivationHeader,
+} from "../cli/nix/derivation.ts";
 import type { NixPathInfo } from "../cli/push.ts";
 import {
   fetchWithRetry,
   filterReachableFromBuiltOutputs,
   groupByDependencyOrder,
+  parseNixBuildTraceInfoJson,
 } from "../cli/push.ts";
 import { resolveEnvWithFiles, startNodeServer } from "../entry/node.ts";
 import { createWebApp } from "../entry/web.ts";
 import { MAIN_SCOPE, formatDurationMs, prScope } from "../shared/format.ts";
 import {
   SigningKeyPair,
+  base64ToBytes,
+  buildTraceFingerprint,
+  drvPathBasename,
   normalizeReferences,
+  renderBuildTraceDoi,
+  renderNarInfo,
   storePathBasename,
   unixNow,
+  validateContentAddress,
+  validateOutputName,
 } from "../shared/nix-format.ts";
 import {
   DEFAULT_UPLOAD_CHUNK_SIZE,
@@ -36,6 +49,7 @@ import {
   loadMigrations,
   openNodeSqlite,
 } from "./db/sqlite.ts";
+import type { ScopedBuildTraceKey, StorePathKey } from "./db.ts";
 import {
   TOUCH_THROTTLE_SECONDS,
   cacheBlobVersionIds,
@@ -45,15 +59,20 @@ import {
   deletePrScope,
   deleteStorePaths,
   evictExpiredPrScopes,
+  evictExpiredPrScopesWithTraces,
+  evictStaleMainBuildTraces,
   evictStaleMainPaths,
+  existingBuildTraces,
   existingStoreHashes,
   getBlobForDownload,
+  getBuildTrace,
   getNarInfo,
   listStorePaths,
   listUnreferencedBlobs,
   markBlobGcBlocked,
   saveGcPackageCursor,
   shiftGcPackageCursor,
+  touchBuildTraceAccessedThrottled,
 } from "./db.ts";
 import { createMockHranaServer } from "./hrana-test-helper.ts";
 
@@ -71,6 +90,7 @@ describe("portable Firn server & database adapters", () => {
       "0004_drop_redundant_indexes.sql",
       "0005_gc_perf.sql",
       "0006_gc_cursors_and_epochs.sql",
+      "0007_ca_derivations.sql",
     ]);
     expect(migrations.every((m) => m.statements.length > 0)).toBeTruthy();
 
@@ -116,6 +136,26 @@ describe("portable Firn server & database adapters", () => {
     ).toBeTruthy();
     expect(
       gcMigration.statements.some((stmt) => stmt.includes("blobs_epoch")),
+    ).toBeTruthy();
+
+    const caMigration = migrations.find(
+      (m) => m.name === "0007_ca_derivations.sql",
+    )!;
+    const caTriggers = caMigration.statements.filter((stmt) =>
+      stmt.startsWith("CREATE TRIGGER"),
+    );
+
+    expect(caTriggers).toHaveLength(3);
+    expect(
+      caTriggers.some((stmt) => stmt.includes("trg_build_traces_insert_stats")),
+    ).toBeTruthy();
+    expect(
+      caTriggers.some((stmt) => stmt.includes("trg_build_traces_delete_stats")),
+    ).toBeTruthy();
+    expect(
+      caTriggers.some((stmt) =>
+        stmt.includes("trg_build_traces_update_scope_stats"),
+      ),
     ).toBeTruthy();
   });
 
@@ -182,6 +222,8 @@ describe("portable Firn server & database adapters", () => {
       await expect(cacheStats(db)).resolves.toEqual({
         mainPaths: 1,
         prPaths: 0,
+        mainBuildTraces: 0,
+        prBuildTraces: 0,
         activePrs: 0,
       });
       await expect(listStorePaths(db, "so1ve", null, 10)).resolves.toHaveLength(
@@ -578,7 +620,7 @@ describe("portable Firn server & database adapters", () => {
         /^cache\.cli-test-1:/,
       );
       expect(fs.statSync(secretPath).mode & 0o777).toBe(0o600);
-      expect(migrateOut.stdout).toContain("Applied 6 migration(s)");
+      expect(migrateOut.stdout).toContain("Applied 7 migration(s)");
 
       const runCliError = (
         args: string[],
@@ -2104,7 +2146,11 @@ describe("portable Firn server & database adapters", () => {
       );
       const initialResult = await commitEntries(db, initialBatch);
 
-      expect(initialResult).toEqual({ committed: 45, overwritten: [] });
+      expect(initialResult).toEqual({
+        committed: 45,
+        overwritten: [],
+        overwrittenBuildTraces: [],
+      });
 
       // Same-second overwrite returns exact pre-existing key and excludes new insert
       const overwriteResult = await commitEntries(db, [
@@ -2117,6 +2163,7 @@ describe("portable Firn server & database adapters", () => {
         overwritten: [
           { scope: MAIN_SCOPE, storeHash: String(1).padStart(32, "a") },
         ],
+        overwrittenBuildTraces: [],
       });
 
       // evictStaleMainPaths aborts delete when commit_epoch increments after closure read
@@ -2375,6 +2422,757 @@ describe("portable Firn server & database adapters", () => {
           "SELECT owner FROM _firn_migration_lock WHERE id = 1",
         ),
       ).resolves.toEqual({ owner: "second-runner" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("renders NarInfo CA field, validates CA/build-trace inputs, and verifies Ed25519 build trace signatures", async () => {
+    const emptySha256 =
+      "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+    const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const storePath = `/nix/store/${hash}-ca-hello`;
+    const drvBase = `${"b".repeat(32)}-ca-hello.drv`;
+    const narInfo = {
+      storePath,
+      url: `nar/${"1".repeat(64)}.nar.zst`,
+      fileHash: emptySha256,
+      fileSize: 512,
+      narHash: emptySha256,
+      narSize: 1024,
+      references: [],
+      deriver: drvBase,
+      sig: "cache.local-1:sig",
+    };
+
+    expect(renderNarInfo(narInfo)).not.toContain("CA:");
+    expect(
+      renderNarInfo({ ...narInfo, ca: `fixed:r:${emptySha256}` }),
+    ).toContain(`Sig: cache.local-1:sig\nCA: fixed:r:${emptySha256}\n`);
+
+    for (const validCa of [
+      `text:${emptySha256}`,
+      `fixed:r:${emptySha256}`,
+      `fixed:git:sha256:${"c".repeat(64)}`,
+      "fixed:sha512:abc123",
+    ]) {
+      expect(() => validateContentAddress(validCa)).not.toThrow();
+    }
+
+    for (const invalidCa of [
+      "",
+      "text:sha256:too-short",
+      `text:sha256:${"e".repeat(52)}`,
+      "fixed:sha256:",
+      `fixed:r:${emptySha256} extra`,
+      `fixed:r:${emptySha256}\nInjected: 1`,
+      "floating:sha256:abc",
+    ]) {
+      expect(() => validateContentAddress(invalidCa)).toThrow();
+    }
+
+    expect(drvPathBasename(`/nix/store/${drvBase}`)).toBe(drvBase);
+    expect(drvPathBasename(drvBase)).toBe(drvBase);
+    expect(() => drvPathBasename(`/nix/store/${hash}-not-a-drv`)).toThrow();
+    expect(() => drvPathBasename(`/nix/store/${hash}/nested.drv`)).toThrow();
+
+    for (const validOut of ["out", "dev", "doc-1_2+a.b?c=d"]) {
+      expect(() => validateOutputName(validOut)).not.toThrow();
+    }
+    for (const invalidOut of ["", ".", "..", "out/sub", "out name"]) {
+      expect(() => validateOutputName(invalidOut)).toThrow();
+    }
+
+    const fp = buildTraceFingerprint(`/nix/store/${drvBase}`, "out", storePath);
+
+    expect(fp).toBe(
+      JSON.stringify({
+        key: { drvPath: drvBase, outputName: "out" },
+        value: { outPath: `${hash}-ca-hello` },
+      }),
+    );
+
+    const keyPair = await SigningKeyPair.generate("cache.local-1");
+    const sig = await keyPair.signFingerprint(fp);
+    const doi = renderBuildTraceDoi(storePath, sig);
+
+    expect(doi.endsWith("\n")).toBeTruthy();
+
+    const parsedDoi = JSON.parse(doi) as {
+      outPath: string;
+      signatures: { keyName: string; sig: string }[];
+    };
+
+    expect(parsedDoi.outPath).toBe(`${hash}-ca-hello`);
+    expect(parsedDoi.signatures).toHaveLength(1);
+    expect(parsedDoi.signatures[0]?.keyName).toBe("cache.local-1");
+
+    const pubStr = keyPair.publicString();
+    const pubBytes = base64ToBytes(pubStr.slice(pubStr.indexOf(":") + 1));
+    const sigBytes = base64ToBytes(parsedDoi.signatures[0].sig);
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      pubBytes,
+      "Ed25519",
+      false,
+      ["verify"],
+    );
+
+    await expect(
+      crypto.subtle.verify(
+        "Ed25519",
+        cryptoKey,
+        sigBytes,
+        new TextEncoder().encode(fp),
+      ),
+    ).resolves.toBeTruthy();
+
+    expect(() => renderBuildTraceDoi(storePath, "missing-colon")).toThrow();
+    expect(() => renderBuildTraceDoi(storePath, ":empty-key")).toThrow();
+  });
+
+  it("parses Nix derivation headers with escapes, nested inputDrvs, and CA/FOD classifiers", () => {
+    const inputAddressed = parseDerivationHeader(
+      'Derive([("out","/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app","","")],[("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep.drv",["out"])],["/nix/store/cccccccccccccccccccccccccccccccc-src"],"x86_64-linux","/bin/sh",["-c","echo hi"],[("out","/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app")])',
+    );
+
+    expect(inputAddressed).toEqual({
+      outputs: [
+        {
+          name: "out",
+          path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app",
+          hashAlgo: "",
+          hash: "",
+        },
+      ],
+      hasInputDrvs: true,
+      inputSrcs: ["/nix/store/cccccccccccccccccccccccccccccccc-src"],
+    });
+    expect(isFixedOutputDerivation(inputAddressed)).toBeFalsy();
+    expect(hasFloatingCaOutput(inputAddressed)).toBeFalsy();
+
+    const fod = parseDerivationHeader(
+      'Derive([("out","/nix/store/dddddddddddddddddddddddddddddddd-src.tar.gz","r:sha256","0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73")],[],["/nix/store/ffffffffffffffffffffffffffffffff-builder.sh"],"builtin","builtin:fetchurl",[],{})',
+    );
+
+    expect(fod.hasInputDrvs).toBeFalsy();
+    expect(isFixedOutputDerivation(fod)).toBeTruthy();
+    expect(hasFloatingCaOutput(fod)).toBeFalsy();
+
+    const floatingMulti = parseDerivationHeader(
+      'Derive([("out","","r:sha256",""),("dev","","r:sha256","")],[("/nix/store/11111111111111111111111111111111-cc.drv",["out"])],[],"x86_64-linux","/bin/sh",[],[])',
+    );
+
+    expect(floatingMulti.outputs).toHaveLength(2);
+    expect(hasFloatingCaOutput(floatingMulti)).toBeTruthy();
+    expect(isFixedOutputDerivation(floatingMulti)).toBeFalsy();
+
+    const resolvedDeferred = parseDerivationHeader(
+      'Derive([("out","/nix/store/22222222222222222222222222222222-resolved","","")],[],["/nix/store/33333333333333333333333333333333-build-ca-tool"],"x86_64-linux","/bin/sh",[],[])',
+    );
+
+    expect(resolvedDeferred.hasInputDrvs).toBeFalsy();
+    expect(resolvedDeferred.inputSrcs).toEqual([
+      "/nix/store/33333333333333333333333333333333-build-ca-tool",
+    ]);
+    expect(isFixedOutputDerivation(resolvedDeferred)).toBeFalsy();
+    expect(hasFloatingCaOutput(resolvedDeferred)).toBeFalsy();
+
+    // Dynamic derivations nest tuples/lists and quoted delimiters inside inputDrvs
+    const nested = parseDerivationHeader(
+      'Derive([("out","/nix/store/44444444444444444444444444444444-dyn","","")],[("/nix/store/55555555555555555555555555555555-gen.drv",(["out"],[("/nix/store/66666666666666666666666666666666-inner-\\"]\\").drv",["dev"])]))],["/nix/store/77777777777777777777777777777777-a\\"b\\\\c\\nd\\te\\rf\\x"],invalid-tail-skipped)',
+    );
+
+    expect(nested.hasInputDrvs).toBeTruthy();
+    expect(nested.inputSrcs).toEqual([
+      '/nix/store/77777777777777777777777777777777-a"b\\c\nd\te\rfx',
+    ]);
+
+    expect(() => parseDerivationHeader("not-a-derivation")).toThrow();
+  });
+
+  it("keeps floating CA roots in filterReachableFromBuiltOutputs and parses Nix 2.35 build-trace JSON", () => {
+    const floatingHash = "1".padStart(32, "0");
+    const runtimeFodHash = "2".padStart(32, "0");
+    const unrefFodHash = "3".padStart(32, "0");
+    const missingDrvFodHash = "4".padStart(32, "0");
+    const caValue =
+      "fixed:r:sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+
+    const floatingDrv = `${floatingHash}-floating-ca.drv`;
+    const fodDrv = `${unrefFodHash}-fod.drv`;
+
+    const floatingOut: NixPathInfo = {
+      path: `/nix/store/${floatingHash}-floating-ca`,
+      storeHash: floatingHash,
+      narSize: 120,
+      deriver: floatingDrv,
+      ca: caValue,
+      references: [`${runtimeFodHash}-runtime-fod`],
+      signatures: [],
+    };
+    const runtimeFod: NixPathInfo = {
+      path: `/nix/store/${runtimeFodHash}-runtime-fod`,
+      storeHash: runtimeFodHash,
+      narSize: 100,
+      deriver: `${runtimeFodHash}-runtime-fod.drv`,
+      ca: caValue,
+      references: [],
+      signatures: [],
+    };
+    const unrefFod: NixPathInfo = {
+      path: `/nix/store/${unrefFodHash}-fod`,
+      storeHash: unrefFodHash,
+      narSize: 100,
+      deriver: fodDrv,
+      ca: caValue,
+      references: [],
+      signatures: [],
+    };
+    const missingDrvFod: NixPathInfo = {
+      path: `/nix/store/${missingDrvFodHash}-missing-drv-fod`,
+      storeHash: missingDrvFodHash,
+      narSize: 100,
+      deriver: `${missingDrvFodHash}-missing.drv`,
+      ca: caValue,
+      references: [],
+      signatures: [],
+    };
+
+    const derivers = new Map([
+      [
+        floatingDrv,
+        parseDerivationHeader(
+          'Derive([("out","","r:sha256","")],[],[],"x86_64-linux","/bin/sh",[],[])',
+        ),
+      ],
+      [
+        fodDrv,
+        parseDerivationHeader(
+          `Derive([("out","${unrefFod.path}","r:sha256","deadbeef")],[],[],"builtin","builtin:fetchurl",[],[])`,
+        ),
+      ],
+    ]);
+
+    const filtered = filterReachableFromBuiltOutputs(
+      [floatingOut, runtimeFod, unrefFod, missingDrvFod],
+      new Set([floatingOut.path, missingDrvFod.path, unrefFod.path]),
+      (deriver) => derivers.get(deriver) ?? null,
+    );
+
+    expect(filtered.map((item) => item.path)).toEqual([
+      floatingOut.path,
+      runtimeFod.path,
+    ]);
+
+    const drvBase = `${"a".repeat(32)}-ca-app.drv`;
+    const outHash = "b".repeat(32);
+    const outBase = `${outHash}-ca-app`;
+    const traces = parseNixBuildTraceInfoJson(
+      JSON.stringify([
+        { opaquePath: `/nix/store/${"c".repeat(32)}-opaque` },
+        {
+          key: { drvPath: drvBase, outputName: "out" },
+          value: {
+            outPath: `/nix/store/${outBase}`,
+            signatures: [
+              { keyName: "cache.local-1", sig: "sigObj" },
+              "other-key-1:sigStr",
+            ],
+          },
+        },
+      ]),
+    );
+
+    expect(traces).toEqual([
+      {
+        drvPath: `/nix/store/${drvBase}`,
+        drvBasename: drvBase,
+        outputName: "out",
+        outPath: `/nix/store/${outBase}`,
+        outStoreHash: outHash,
+        signatures: ["cache.local-1:sigObj", "other-key-1:sigStr"],
+      },
+    ]);
+  });
+
+  it("commits, serves, PR-falls-back, and evicts build traces across Node SQLite and Hono routes", async () => {
+    const db = openNodeSqlite(":memory:");
+    try {
+      await applyMigrations(db);
+
+      let writeCalls = 0;
+      const trackedDb: typeof db = {
+        first: (...args) => db.first(...args),
+        all: (...args) => db.all(...args),
+        async run(...args) {
+          writeCalls += 1;
+
+          return db.run(...args);
+        },
+        async batch(stmts) {
+          writeCalls += 1;
+
+          return db.batch(stmts);
+        },
+        close: () => db.close(),
+      };
+
+      const mainKey = await SigningKeyPair.generate("cache.local-1");
+      const prKey = await SigningKeyPair.generate("cache.local-pr-1");
+      const config = await loadConfig({
+        PUBLIC_BASE_URL: "https://cache.local",
+        OWNERS_JSON: JSON.stringify([
+          { name: "so1ve", owner_type: "user", github_owner_id: 58_381_667 },
+        ]),
+        MAIN_SIGNING_KEY: mainKey.secretString(),
+        PR_SIGNING_KEY: prKey.secretString(),
+      });
+
+      const zeroHash =
+        "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+      const caValue = `fixed:r:${zeroHash}`;
+      const mainOutHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const mainOutPath = `/nix/store/${mainOutHash}-ca-main`;
+      const mainDrv = `${"1".repeat(32)}-ca-main.drv`;
+      const mainBuildOnlyHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+      const mainBuildOnlyPath = `/nix/store/${mainBuildOnlyHash}-build-only`;
+      const mainBuildOnlyDrv = `${"2".repeat(32)}-build-only.drv`;
+      const doublyStaleHash = "cccccccccccccccccccccccccccccccc";
+      const doublyStalePath = `/nix/store/${doublyStaleHash}-doubly-stale`;
+      const doublyStaleDrv = `${"3".repeat(32)}-doubly-stale.drv`;
+      const prOutHash = "dddddddddddddddddddddddddddddddd";
+      const prOutPath = `/nix/store/${prOutHash}-pr-ca`;
+      const prDrv = `${"4".repeat(32)}-pr-ca.drv`;
+      const scopePr = prScope("so1ve", "demo", 5);
+
+      const mainTraceSig = await mainKey.signFingerprint(
+        buildTraceFingerprint(mainDrv, "out", mainOutPath),
+      );
+      const buildOnlySig = await mainKey.signFingerprint(
+        buildTraceFingerprint(mainBuildOnlyDrv, "out", mainBuildOnlyPath),
+      );
+      const doublyStaleSig = await mainKey.signFingerprint(
+        buildTraceFingerprint(doublyStaleDrv, "out", doublyStalePath),
+      );
+      const prTraceSig = await prKey.signFingerprint(
+        buildTraceFingerprint(prDrv, "out", prOutPath),
+      );
+
+      const makePrCommit = (prNumber: number) => ({
+        ownerId: "so1ve",
+        scope: prScope("so1ve", "demo", prNumber),
+        prInfo: { repo: "demo", number: prNumber },
+        ghcrPackage: "demo-cache",
+        manifestDigest: `sha256:${"d".repeat(64)}`,
+        blobDigest: "4".repeat(64),
+        fileSize: 512,
+        storeHash: prOutHash,
+        storePath: prOutPath,
+        narHash: zeroHash,
+        narSize: 1024,
+        fileHash: zeroHash,
+        deriver: prDrv,
+        references: [],
+        ca: caValue,
+        signature: "cache.local-pr-1:nar-sig",
+        now: 1000,
+      });
+
+      await commitEntries(
+        trackedDb,
+        [
+          {
+            ownerId: "so1ve",
+            scope: MAIN_SCOPE,
+            prInfo: null,
+            ghcrPackage: "demo-cache",
+            manifestDigest: `sha256:${"a".repeat(64)}`,
+            blobDigest: "1".repeat(64),
+            fileSize: 512,
+            storeHash: mainOutHash,
+            storePath: mainOutPath,
+            narHash: zeroHash,
+            narSize: 1024,
+            fileHash: zeroHash,
+            deriver: mainDrv,
+            references: [],
+            ca: caValue,
+            signature: "cache.local-1:nar-sig",
+            now: 1000,
+          },
+          makePrCommit(5),
+        ],
+        TOUCH_THROTTLE_SECONDS,
+        [
+          {
+            ownerId: "so1ve",
+            scope: MAIN_SCOPE,
+            prInfo: null,
+            drvPath: mainDrv,
+            outputName: "out",
+            outPath: mainOutPath,
+            outStoreHash: mainOutHash,
+            signature: mainTraceSig,
+            now: 100,
+          },
+          {
+            ownerId: "so1ve",
+            scope: MAIN_SCOPE,
+            prInfo: null,
+            drvPath: mainBuildOnlyDrv,
+            outputName: "out",
+            outPath: mainBuildOnlyPath,
+            outStoreHash: mainBuildOnlyHash,
+            signature: buildOnlySig,
+            now: 1000,
+          },
+          {
+            ownerId: "so1ve",
+            scope: MAIN_SCOPE,
+            prInfo: null,
+            drvPath: doublyStaleDrv,
+            outputName: "out",
+            outPath: doublyStalePath,
+            outStoreHash: doublyStaleHash,
+            signature: doublyStaleSig,
+            now: 100,
+          },
+          {
+            ownerId: "so1ve",
+            scope: scopePr,
+            prInfo: { repo: "demo", number: 5 },
+            drvPath: prDrv,
+            outputName: "out",
+            outPath: prOutPath,
+            outStoreHash: prOutHash,
+            signature: prTraceSig,
+            now: 1000,
+          },
+        ],
+      );
+
+      await expect(cacheStats(trackedDb)).resolves.toEqual({
+        mainPaths: 1,
+        prPaths: 1,
+        mainBuildTraces: 3,
+        prBuildTraces: 1,
+        activePrs: 1,
+      });
+
+      await expect(
+        existingBuildTraces(trackedDb, scopePr, [
+          { drv_path: mainDrv, output_name: "out" },
+          { drv_path: prDrv, output_name: "out" },
+          { drv_path: `${"9".repeat(32)}-missing.drv`, output_name: "out" },
+        ]),
+      ).resolves.toEqual(new Set([`${mainDrv}^out`, `${prDrv}^out`]));
+
+      const app = createApp(() => ({ db: trackedDb, config }));
+
+      const narinfoRes = await app.fetch(
+        new Request(`https://cache.local/${mainOutHash}.narinfo`),
+      );
+
+      expect(narinfoRes.status).toBe(200);
+      await expect(narinfoRes.text()).resolves.toContain(`CA: ${caValue}`);
+
+      const mainDoiRes = await app.fetch(
+        new Request(`https://cache.local/build-trace-v2/${mainDrv}/out.doi`),
+      );
+
+      expect(mainDoiRes.status).toBe(200);
+      expect(mainDoiRes.headers.get("content-type")).toContain(
+        "application/json",
+      );
+      expect(mainDoiRes.headers.get("cache-control")).toBe(
+        "public, max-age=3600",
+      );
+      await expect(mainDoiRes.json()).resolves.toEqual({
+        outPath: `${mainOutHash}-ca-main`,
+        signatures: [
+          {
+            keyName: "cache.local-1",
+            sig: mainTraceSig.slice(mainTraceSig.indexOf(":") + 1),
+          },
+        ],
+      });
+
+      // PR overlay falls back to main while PR-only traces stay hidden from main
+      const fallbackRes = await app.fetch(
+        new Request(
+          `https://cache.local/pr/so1ve/demo/5/build-trace-v2/${mainDrv}/out.doi`,
+        ),
+      );
+
+      expect(fallbackRes.status).toBe(200);
+
+      const prOnlyOnMainRes = await app.fetch(
+        new Request(`https://cache.local/build-trace-v2/${prDrv}/out.doi`),
+      );
+
+      expect(prOnlyOnMainRes.status).toBe(404);
+      expect(prOnlyOnMainRes.headers.get("cache-control")).toBe("no-store");
+
+      const prDoiRes = await app.fetch(
+        new Request(
+          `https://cache.local/pr/so1ve/demo/5/build-trace-v2/${prDrv}/out.doi`,
+        ),
+      );
+
+      expect(prDoiRes.status).toBe(200);
+      expect(prDoiRes.headers.get("cache-control")).toBe("public, max-age=300");
+
+      const invalidOutputRes = await app.fetch(
+        new Request(`https://cache.local/build-trace-v2/${mainDrv}/out`),
+      );
+
+      expect(invalidOutputRes.status).toBe(404);
+
+      const storedPrTrace = await getBuildTrace(
+        trackedDb,
+        scopePr,
+        prDrv,
+        "out",
+      );
+
+      expect(storedPrTrace).not.toBeNull();
+      expect(storedPrTrace!.lastAccessedAt).toBeGreaterThan(1000);
+
+      const touchedAt = storedPrTrace!.lastAccessedAt;
+
+      await expect(
+        touchBuildTraceAccessedThrottled(
+          trackedDb,
+          storedPrTrace!.id,
+          touchedAt + 50,
+          100,
+        ),
+      ).resolves.toBeTruthy();
+
+      await expect(
+        getBuildTrace(trackedDb, scopePr, prDrv, "out"),
+      ).resolves.toMatchObject({ lastAccessedAt: touchedAt });
+
+      await expect(
+        touchBuildTraceAccessedThrottled(
+          trackedDb,
+          storedPrTrace!.id,
+          touchedAt + 200,
+          100,
+        ),
+      ).resolves.toBeTruthy();
+
+      await expect(
+        getBuildTrace(trackedDb, scopePr, prDrv, "out"),
+      ).resolves.toMatchObject({ lastAccessedAt: touchedAt + 200 });
+
+      const removedPrTraces: ScopedBuildTraceKey[] = [];
+
+      await expect(
+        deletePrScope(trackedDb, "so1ve", "demo", 5, removedPrTraces),
+      ).resolves.toEqual([{ scope: scopePr, storeHash: prOutHash }]);
+      expect(removedPrTraces).toEqual([
+        { scope: scopePr, drvPath: prDrv, outputName: "out" },
+      ]);
+      await expect(
+        touchBuildTraceAccessedThrottled(
+          trackedDb,
+          storedPrTrace!.id,
+          touchedAt + 400,
+          100,
+        ),
+      ).resolves.toBeFalsy();
+      await expect(
+        getBuildTrace(trackedDb, scopePr, prDrv, "out"),
+      ).resolves.toBeNull();
+      await expect(cacheStats(trackedDb)).resolves.toMatchObject({
+        prPaths: 0,
+        prBuildTraces: 0,
+      });
+
+      // Expired PR scope eviction handles build_traces and preserves zero-write fast path
+      const scopePr2 = prScope("so1ve", "demo", 6);
+      await commitEntries(
+        trackedDb,
+        [makePrCommit(6)],
+        TOUCH_THROTTLE_SECONDS,
+        [
+          {
+            ownerId: "so1ve",
+            scope: scopePr2,
+            prInfo: { repo: "demo", number: 6 },
+            drvPath: prDrv,
+            outputName: "out",
+            outPath: prOutPath,
+            outStoreHash: prOutHash,
+            signature: prTraceSig,
+            now: 1000,
+          },
+        ],
+      );
+
+      const writesBeforePrEvict = writeCalls;
+      const evictedPrPaths: StorePathKey[] = [];
+      const evictedPrTraces: ScopedBuildTraceKey[] = [];
+
+      await expect(
+        evictExpiredPrScopesWithTraces(
+          trackedDb,
+          500,
+          false,
+          evictedPrPaths,
+          evictedPrTraces,
+        ),
+      ).resolves.toEqual({ pathsRemoved: 0, buildTracesRemoved: 0 });
+      expect(writeCalls).toBe(writesBeforePrEvict);
+      expect(evictedPrPaths).toEqual([]);
+      expect(evictedPrTraces).toEqual([]);
+
+      await expect(
+        evictExpiredPrScopesWithTraces(
+          trackedDb,
+          1001,
+          true,
+          evictedPrPaths,
+          evictedPrTraces,
+        ),
+      ).resolves.toEqual({ pathsRemoved: 1, buildTracesRemoved: 1 });
+      expect(writeCalls).toBe(writesBeforePrEvict);
+      expect(evictedPrPaths).toEqual([]);
+      expect(evictedPrTraces).toEqual([]);
+
+      await expect(
+        evictExpiredPrScopesWithTraces(
+          trackedDb,
+          1001,
+          false,
+          evictedPrPaths,
+          evictedPrTraces,
+        ),
+      ).resolves.toEqual({ pathsRemoved: 1, buildTracesRemoved: 1 });
+      expect(writeCalls).toBe(writesBeforePrEvict + 1);
+      expect(evictedPrPaths).toEqual([
+        { scope: scopePr2, storeHash: prOutHash },
+      ]);
+      expect(evictedPrTraces).toEqual([
+        { scope: scopePr2, drvPath: prDrv, outputName: "out" },
+      ]);
+
+      // evictStaleMainBuildTraces keeps main-store-backed and recently-accessed traces, evicting only doubly-stale rows
+      const writesBeforeMainEvict = writeCalls;
+      const evictedMainTraces: ScopedBuildTraceKey[] = [];
+
+      await expect(
+        evictStaleMainBuildTraces(trackedDb, 500, true, evictedMainTraces),
+      ).resolves.toBe(1);
+      expect(writeCalls).toBe(writesBeforeMainEvict);
+      expect(evictedMainTraces).toEqual([]);
+
+      await expect(
+        evictStaleMainBuildTraces(trackedDb, 500, false, evictedMainTraces),
+      ).resolves.toBe(1);
+      expect(evictedMainTraces).toEqual([
+        { scope: MAIN_SCOPE, drvPath: doublyStaleDrv, outputName: "out" },
+      ]);
+      await expect(
+        getBuildTrace(trackedDb, MAIN_SCOPE, mainDrv, "out"),
+      ).resolves.not.toBeNull();
+      await expect(
+        getBuildTrace(trackedDb, MAIN_SCOPE, mainBuildOnlyDrv, "out"),
+      ).resolves.not.toBeNull();
+      await expect(
+        getBuildTrace(trackedDb, MAIN_SCOPE, doublyStaleDrv, "out"),
+      ).resolves.toBeNull();
+
+      const writesAfterMainEvict = writeCalls;
+
+      await expect(
+        evictStaleMainBuildTraces(trackedDb, 500, false),
+      ).resolves.toBe(0);
+      expect(writeCalls).toBe(writesAfterMainEvict);
+
+      const newTraceDrv = `${"5".repeat(32)}-fresh-trace.drv`;
+      const overwriteRes = await commitEntries(
+        trackedDb,
+        [],
+        TOUCH_THROTTLE_SECONDS,
+        [
+          {
+            ownerId: "so1ve",
+            scope: MAIN_SCOPE,
+            prInfo: null,
+            drvPath: mainDrv,
+            outputName: "out",
+            outPath: mainOutPath,
+            outStoreHash: mainOutHash,
+            signature: `${mainTraceSig}-v2`,
+            now: 1000,
+          },
+          {
+            ownerId: "so1ve",
+            scope: MAIN_SCOPE,
+            prInfo: null,
+            drvPath: newTraceDrv,
+            outputName: "out",
+            outPath: mainBuildOnlyPath,
+            outStoreHash: mainBuildOnlyHash,
+            signature: buildOnlySig,
+            now: 1000,
+          },
+        ],
+      );
+
+      expect(overwriteRes).toEqual({
+        committed: 0,
+        overwritten: [],
+        overwrittenBuildTraces: [
+          { scope: MAIN_SCOPE, drvPath: mainDrv, outputName: "out" },
+        ],
+      });
+
+      const removedBuildOnlyTraces: ScopedBuildTraceKey[] = [];
+
+      await expect(
+        deleteStorePaths(
+          trackedDb,
+          {
+            ownerId: "so1ve",
+            scope: MAIN_SCOPE,
+            storeHash: null,
+            query: "build-only",
+          },
+          removedBuildOnlyTraces,
+        ),
+      ).resolves.toEqual([]);
+      expect(removedBuildOnlyTraces).toEqual([
+        { scope: MAIN_SCOPE, drvPath: mainBuildOnlyDrv, outputName: "out" },
+        { scope: MAIN_SCOPE, drvPath: newTraceDrv, outputName: "out" },
+      ]);
+      await expect(
+        getBuildTrace(trackedDb, MAIN_SCOPE, mainBuildOnlyDrv, "out"),
+      ).resolves.toBeNull();
+
+      const removedMainTraces: ScopedBuildTraceKey[] = [];
+
+      await expect(
+        deleteStorePaths(
+          trackedDb,
+          {
+            ownerId: "so1ve",
+            scope: MAIN_SCOPE,
+            storeHash: mainOutHash,
+            query: null,
+          },
+          removedMainTraces,
+        ),
+      ).resolves.toEqual([{ scope: MAIN_SCOPE, storeHash: mainOutHash }]);
+      expect(removedMainTraces).toEqual([
+        { scope: MAIN_SCOPE, drvPath: mainDrv, outputName: "out" },
+      ]);
+      await expect(
+        getBuildTrace(trackedDb, MAIN_SCOPE, mainDrv, "out"),
+      ).resolves.toBeNull();
     } finally {
       db.close();
     }
