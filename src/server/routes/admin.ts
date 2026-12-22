@@ -4,7 +4,6 @@ import { validateStoreHash } from "../../shared/nix-format.ts";
 import type { AdminStatusResponse } from "../../shared/protocol.ts";
 import type { AppBindings } from "../app.ts";
 import { HttpError, parseOwnerQuery, parsePrParams } from "../app.ts";
-import type { ScopedBuildTraceKey } from "../db.ts";
 import {
   cacheStats,
   deletePrScope,
@@ -86,20 +85,15 @@ export async function handleAdminDeletePaths(
     );
   }
 
-  const removedTraces: ScopedBuildTraceKey[] = [];
-  const removed = await deleteStorePaths(
-    c.get("db"),
-    {
-      ownerId: owner,
-      scope,
-      storeHash: hash,
-      query,
-    },
-    removedTraces,
-  );
-  invalidateNarInfoCache(c, [...removed, ...removedTraces]);
+  const removed = await deleteStorePaths(c.get("db"), {
+    ownerId: owner,
+    scope,
+    storeHash: hash,
+    query,
+  });
+  invalidateNarInfoCache(c, [...removed.paths, ...removed.buildTraces]);
 
-  return c.json({ removed: removed.length });
+  return c.json({ removed: removed.paths.length });
 }
 
 export const handleAdminListPrs = async (
@@ -111,17 +105,15 @@ export async function handleAdminDeletePr(
   c: Context<AppBindings>,
 ): Promise<Response> {
   const { owner, repo, prNumber } = parsePrParams(c, 400);
-  const removedTraces: ScopedBuildTraceKey[] = [];
-  const removed = await deletePrScope(
-    c.get("db"),
+  const removed = await deletePrScope(c.get("db"), owner, repo, prNumber);
+  invalidateNarInfoCache(c, [...removed.paths, ...removed.buildTraces]);
+
+  return c.json({
     owner,
     repo,
-    prNumber,
-    removedTraces,
-  );
-  invalidateNarInfoCache(c, [...removed, ...removedTraces]);
-
-  return c.json({ owner, repo, pr_number: prNumber, removed: removed.length });
+    pr_number: prNumber,
+    removed: removed.paths.length,
+  });
 }
 
 export async function handleAdminGc(

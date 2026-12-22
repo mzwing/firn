@@ -4,7 +4,6 @@ const STORE_NAME_RE = /^[\w+\-.?=]+$/;
 const STORE_PREFIX = "/nix/store/";
 const fixedContentAddressRe =
   /^fixed:(?:r:|git:)?(?:md5|sha1|sha256|sha512):[^\s:]+$/;
-const outputNameRe = /^[\w+.?=-]+$/;
 const encoder = new TextEncoder();
 
 // RFC 8410 PKCS#8 PrivateKeyInfo prefix for a 32-byte Ed25519 seed.
@@ -159,11 +158,16 @@ export function validateOutputName(outputName: string): void {
     !outputName ||
     outputName === "." ||
     outputName === ".." ||
-    !outputNameRe.test(outputName)
+    !STORE_NAME_RE.test(outputName)
   ) {
     throw new Error(`invalid Nix output name '${outputName}'`);
   }
 }
+
+export const buildTraceKeyString = (
+  drvBasename: string,
+  outputName: string,
+): string => `${drvBasename}^${outputName}`;
 
 export const storeHashFromPath = (storePath: string): string =>
   storePathBasename(storePath).slice(0, 32);

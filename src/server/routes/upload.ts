@@ -3,6 +3,7 @@ import type { Context } from "hono";
 import { MAIN_SCOPE, errorMessage, prScope } from "../../shared/format.ts";
 import {
   buildTraceFingerprint,
+  buildTraceKeyString,
   drvPathBasename,
   fingerprint,
   normalizeReferences,
@@ -33,7 +34,6 @@ import {
 } from "../config.ts";
 import type { BuildTraceCommitRecord, CommitRecord } from "../db.ts";
 import {
-  buildTraceKeyString,
   commitEntries,
   existingBuildTraces,
   existingStoreHashes,

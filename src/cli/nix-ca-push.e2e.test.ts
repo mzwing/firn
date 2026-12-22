@@ -780,7 +780,11 @@ describe.skipIf(!liveNixCaAvailable)("live Nix CA CLI push E2E", () => {
       ).toBe(200);
       expect(harness.backend.stats.uploadedNarBlobs).toHaveLength(1);
     } finally {
-      process.env.PATH = originalPath;
+      if (originalPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = originalPath;
+      }
     }
   });
 });

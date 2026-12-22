@@ -860,6 +860,7 @@ describe("firn worker", () => {
     await expect(evictStaleMainPaths(db, 300, false)).resolves.toEqual({
       removed: 1,
       aborted: false,
+      removedHashes: [orphanHash],
     });
     await expect(getNarInfo(db, MAIN_SCOPE, depHash)).resolves.not.toBeNull();
     await expect(getNarInfo(db, MAIN_SCOPE, liveHash)).resolves.not.toBeNull();
@@ -3691,15 +3692,14 @@ describe("firn worker", () => {
     ]);
 
     const baseFetch = createMockFetch(rsa.jwk, store);
+    const ghcrHost = new URL(testEnv.GHCR_REGISTRY_URL!).hostname;
+    const githubApiHost = new URL(testEnv.GITHUB_API_URL!).hostname;
     let ghcrOrGitHubCalls = 0;
     vi.stubGlobal(
       "fetch",
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = new URL(new Request(input, init).url);
-        if (
-          url.hostname === "ghcr.mock" ||
-          url.hostname === "api.github.mock"
-        ) {
+        if (url.hostname === ghcrHost || url.hostname === githubApiHost) {
           ghcrOrGitHubCalls += 1;
         }
 
@@ -4111,6 +4111,160 @@ describe("firn worker", () => {
     );
     expect(
       (await callWorker(`/build-trace-v2/${staleMainDrv}/out.doi`)).status,
+    ).toBe(200);
+  });
+
+  it("shadows main build traces in PR overlays, validates malformed inputs, escapes '?' in drvPath, and purges dangling main traces on GC", async () => {
+    const keys = await (
+      await callWorker("/api/v1/public-keys")
+    ).json<{
+      main_public_key: string;
+      pr_public_key: string;
+    }>();
+    const mainJwt = await issueOidcJwt({
+      ref: "refs/heads/main",
+      event_name: "push",
+    });
+    const prJwt = await issueOidcJwt({
+      ref: "refs/pull/88/merge",
+      event_name: "pull_request",
+    });
+
+    // Legacy client omitting build_traces receives responses without build_trace fields
+    const legacyHash = "1".repeat(32);
+    const legacyPlan = await postUploadJson("/api/v1/uploads/plan", mainJwt, {
+      store_paths: [`/nix/store/${legacyHash}-legacy`],
+    } satisfies PlanRequest);
+
+    expect(legacyPlan.status).toBe(200);
+    await expect(legacyPlan.json<PlanResponse>()).resolves.not.toHaveProperty(
+      "missing_build_traces",
+    );
+
+    const legacyCommit = await postUploadJson(
+      "/api/v1/uploads/commit",
+      mainJwt,
+      { entries: [] } satisfies CommitRequest,
+    );
+
+    expect(legacyCommit.status).toBe(200);
+    await expect(
+      legacyCommit.json<CommitResponse>(),
+    ).resolves.not.toHaveProperty("committed_build_traces");
+
+    // Malformed build_traces and ca values return 400
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/plan", mainJwt, {
+          store_paths: [],
+          build_traces: [{ drv_path: "not-a-drv", output_name: "out" }],
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+          entries: [],
+          build_traces: "bad",
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+          entries: [
+            {
+              store_path: `/nix/store/${legacyHash}-bad-ca`,
+              nar_hash:
+                "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73",
+              nar_size: 1,
+              file_hash:
+                "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73",
+              file_size: 1,
+              manifest_digest: `sha256:${"a".repeat(64)}`,
+              blob_digest: "b".repeat(64),
+              ca: "floating:sha256:invalid",
+              references: [],
+            },
+          ],
+        })
+      ).status,
+    ).toBe(400);
+
+    // PR overlay shadows main build trace for the same (drvPath, outputName) without mutating main
+    const sharedDrv = `${"2".repeat(32)}-shadow?drv.drv`;
+    const mainOutHash = "3".repeat(32);
+    const mainOut = `/nix/store/${mainOutHash}-main-out`;
+    const prOut = `/nix/store/${"4".repeat(32)}-pr-out`;
+    await uploadAndCommit(
+      mainJwt,
+      "so1ve/latchshot-cache",
+      mainOut,
+      "main-shadow-nar",
+    );
+
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", mainJwt, {
+          entries: [],
+          build_traces: [
+            { drv_path: sharedDrv, output_name: "out", out_path: mainOut },
+          ],
+        } satisfies CommitRequest)
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await postUploadJson("/api/v1/uploads/commit", prJwt, {
+          entries: [],
+          build_traces: [
+            { drv_path: sharedDrv, output_name: "out", out_path: prOut },
+          ],
+        } satisfies CommitRequest)
+      ).status,
+    ).toBe(200);
+
+    const encodedDrv = sharedDrv.replaceAll("?", "%3F");
+    const mainDoi = await callWorker(`/build-trace-v2/${encodedDrv}/out.doi`);
+    const prDoi = await callWorker(
+      `/pr/so1ve/latchshot/88/build-trace-v2/${encodedDrv}/out.doi`,
+    );
+
+    expect(mainDoi.status).toBe(200);
+    expect(prDoi.status).toBe(200);
+    await expect(
+      verifySignedDoi(mainDoi, keys.main_public_key, sharedDrv, "out", mainOut),
+    ).resolves.toMatchObject({ matchesKey: true });
+    await expect(
+      verifySignedDoi(prDoi, keys.pr_public_key, sharedDrv, "out", prOut),
+    ).resolves.toMatchObject({ matchesKey: true });
+
+    // When main LRU evicts mainOut, its recently-accessed main build trace is also purged so no dangling .doi remains
+    const db = d1Adapter(env.DB!);
+    await db.run(
+      "UPDATE store_paths SET last_accessed_at = 100 WHERE scope = 'main' AND store_hash = ?1",
+      [mainOutHash],
+    );
+    const gcRes = await callWorker("/api/v1/admin/gc", {
+      method: "POST",
+      headers: { Authorization: "Bearer admin-secret-token" },
+    });
+
+    expect(gcRes.status).toBe(200);
+
+    const gcReport = await gcRes.json<GcReport>();
+
+    expect(gcReport.main_paths_removed).toBe(1);
+    expect(gcReport.main_build_traces_removed).toBe(1);
+    expect(
+      (await callWorker(`/build-trace-v2/${encodedDrv}/out.doi`)).status,
+    ).toBe(404);
+    expect(
+      (
+        await callWorker(
+          `/pr/so1ve/latchshot/88/build-trace-v2/${encodedDrv}/out.doi`,
+        )
+      ).status,
     ).toBe(200);
   });
 });

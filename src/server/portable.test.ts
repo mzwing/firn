@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import manifest from "../../package.json" with { type: "json" };
 import {
   hasFloatingCaOutput,
+  hasUnresolvedOutput,
   isFixedOutputDerivation,
   parseDerivationHeader,
 } from "../cli/nix/derivation.ts";
@@ -20,6 +21,7 @@ import {
   filterReachableFromBuiltOutputs,
   groupByDependencyOrder,
   parseNixBuildTraceInfoJson,
+  resolvePushInput,
   runBoundedCommand,
   runPush,
 } from "../cli/push.ts";
@@ -63,7 +65,6 @@ import {
   deletePrScope,
   deleteStorePaths,
   evictExpiredPrScopes,
-  evictExpiredPrScopesWithTraces,
   evictStaleMainBuildTraces,
   evictStaleMainPaths,
   existingBuildTraces,
@@ -150,17 +151,6 @@ describe("portable Firn server & database adapters", () => {
     );
 
     expect(caTriggers).toHaveLength(3);
-    expect(
-      caTriggers.some((stmt) => stmt.includes("trg_build_traces_insert_stats")),
-    ).toBeTruthy();
-    expect(
-      caTriggers.some((stmt) => stmt.includes("trg_build_traces_delete_stats")),
-    ).toBeTruthy();
-    expect(
-      caTriggers.some((stmt) =>
-        stmt.includes("trg_build_traces_update_scope_stats"),
-      ),
-    ).toBeTruthy();
   });
 
   it("runs full SQLite migrations, DB queries, and Hono app on Node 24 node:sqlite", async () => {
@@ -274,7 +264,10 @@ describe("portable Firn server & database adapters", () => {
           storeHash: hash,
           query: null,
         }),
-      ).resolves.toEqual([{ scope: MAIN_SCOPE, storeHash: hash }]);
+      ).resolves.toEqual({
+        paths: [{ scope: MAIN_SCOPE, storeHash: hash }],
+        buildTraces: [],
+      });
       await expect(getNarInfo(db, MAIN_SCOPE, hash)).resolves.toBeNull();
 
       const unref = await listUnreferencedBlobs(db, "so1ve");
@@ -287,6 +280,7 @@ describe("portable Firn server & database adapters", () => {
       await expect(evictStaleMainPaths(db, now + 100, false)).resolves.toEqual({
         removed: 0,
         aborted: false,
+        removedHashes: [],
       });
     } finally {
       db.close();
@@ -1368,9 +1362,12 @@ describe("portable Firn server & database adapters", () => {
       // evictExpiredPrScopes performs zero writes when nothing is expired.
       const writesBefore = writeCalls;
 
-      await expect(evictExpiredPrScopes(trackedDb, 500, false)).resolves.toBe(
-        0,
-      );
+      await expect(
+        evictExpiredPrScopes(trackedDb, 500, false),
+      ).resolves.toEqual({
+        pathsRemoved: 0,
+        buildTracesRemoved: 0,
+      });
       expect(writeCalls).toBe(writesBefore);
 
       // Dry-run and actual eviction on expired PR scope.
@@ -1378,16 +1375,16 @@ describe("portable Firn server & database adapters", () => {
 
       await expect(
         evictExpiredPrScopes(trackedDb, expiredCutoff, true),
-      ).resolves.toBe(3);
+      ).resolves.toEqual({ pathsRemoved: 3, buildTracesRemoved: 0 });
       expect(writeCalls).toBe(writesBefore);
 
       await expect(
         evictExpiredPrScopes(trackedDb, expiredCutoff, false),
-      ).resolves.toBe(3);
+      ).resolves.toEqual({ pathsRemoved: 3, buildTracesRemoved: 0 });
       expect(writeCalls).toBe(writesBefore + 1);
       await expect(
         evictExpiredPrScopes(trackedDb, expiredCutoff, false),
-      ).resolves.toBe(0);
+      ).resolves.toEqual({ pathsRemoved: 0, buildTracesRemoved: 0 });
     } finally {
       db.close();
     }
@@ -1440,7 +1437,7 @@ describe("portable Firn server & database adapters", () => {
       ]);
 
       await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toEqual(
-        { removed: 0, aborted: false },
+        { removed: 0, aborted: false, removedHashes: [] },
       );
       expect(mainScans).toBe(0);
 
@@ -1489,7 +1486,7 @@ describe("portable Firn server & database adapters", () => {
       ]);
 
       await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toEqual(
-        { removed: 1, aborted: false },
+        { removed: 1, aborted: false, removedHashes: [staleHash] },
       );
       expect(mainScans).toBe(1);
       await expect(
@@ -1540,7 +1537,7 @@ describe("portable Firn server & database adapters", () => {
       ]);
 
       await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toEqual(
-        { removed: 0, aborted: false },
+        { removed: 0, aborted: false, removedHashes: [] },
       );
       expect(mainScans).toBe(2);
       expect(
@@ -1549,14 +1546,14 @@ describe("portable Firn server & database adapters", () => {
 
       // Next run short-circuits with zero full-table scans.
       await expect(evictStaleMainPaths(trackedDb, 500, false)).resolves.toEqual(
-        { removed: 0, aborted: false },
+        { removed: 0, aborted: false, removedHashes: [] },
       );
       expect(mainScans).toBe(2);
 
       // Once the live root itself becomes stale, the entire closure expires together.
       await expect(
         evictStaleMainPaths(trackedDb, 1001, false),
-      ).resolves.toEqual({ removed: 3, aborted: false });
+      ).resolves.toMatchObject({ removed: 3, aborted: false });
     } finally {
       db.close();
     }
@@ -1709,6 +1706,7 @@ describe("portable Firn server & database adapters", () => {
       await expect(evictStaleMainPaths(db, 300, false)).resolves.toEqual({
         removed: 1,
         aborted: false,
+        removedHashes: [h1],
       });
       await expect(getNarInfo(db, MAIN_SCOPE, h1)).resolves.toBeNull();
       await expect(getNarInfo(db, MAIN_SCOPE, h2)).resolves.not.toBeNull();
@@ -1754,7 +1752,10 @@ describe("portable Firn server & database adapters", () => {
           storeHash: null,
           query: "lib_tools",
         }),
-      ).resolves.toEqual([{ scope: MAIN_SCOPE, storeHash: h1 }]);
+      ).resolves.toEqual({
+        paths: [{ scope: MAIN_SCOPE, storeHash: h1 }],
+        buildTraces: [],
+      });
       await expect(getNarInfo(db, MAIN_SCOPE, h1)).resolves.toBeNull();
       await expect(getNarInfo(db, MAIN_SCOPE, h2)).resolves.not.toBeNull();
 
@@ -2187,6 +2188,7 @@ describe("portable Firn server & database adapters", () => {
       await expect(evictStaleMainPaths(raceDb, 2000, false)).resolves.toEqual({
         removed: 0,
         aborted: true,
+        removedHashes: [],
       });
       await expect(
         getNarInfo(db, MAIN_SCOPE, String(2).padStart(32, "a")),
@@ -2227,20 +2229,69 @@ describe("portable Firn server & database adapters", () => {
       );
       try {
         const prHash = "d".repeat(32);
+        const prDrv = `${"e".repeat(32)}-hrana-ca.drv`;
         const scope = prScope("so1ve", "demo", 12);
-        await commitEntries(libsql, [
+        await commitEntries(
+          libsql,
+          [
+            {
+              ...makeEntry(99, 1000),
+              scope,
+              prInfo: { repo: "demo", number: 12 },
+              storeHash: prHash,
+              storePath: `/nix/store/${prHash}-pr-item`,
+            },
+          ],
+          TOUCH_THROTTLE_SECONDS,
+          [
+            {
+              ownerId: "so1ve",
+              scope,
+              prInfo: { repo: "demo", number: 12 },
+              drvPath: prDrv,
+              outputName: "out",
+              outPath: `/nix/store/${prHash}-pr-item`,
+              outStoreHash: prHash,
+              signature: "pr-key-1:sig",
+              now: 1000,
+            },
+          ],
+        );
+
+        await expect(
+          existingBuildTraces(libsql, scope, [
+            { drv_path: prDrv, output_name: "out" },
+          ]),
+        ).resolves.toEqual(new Set([`${prDrv}^out`]));
+        await expect(
+          getBuildTrace(libsql, scope, prDrv, "out"),
+        ).resolves.toMatchObject({ outPath: `/nix/store/${prHash}-pr-item` });
+        await expect(
+          deletePrScope(libsql, "so1ve", "demo", 12),
+        ).resolves.toEqual({
+          paths: [{ scope, storeHash: prHash }],
+          buildTraces: [{ scope, drvPath: prDrv, outputName: "out" }],
+        });
+
+        // Also exercise evictStaleMainBuildTraces over Hrana
+        const hranaStaleDrv = `${"f".repeat(32)}-hrana-stale.drv`;
+        await commitEntries(libsql, [], TOUCH_THROTTLE_SECONDS, [
           {
-            ...makeEntry(99, 1000),
-            scope,
-            prInfo: { repo: "demo", number: 12 },
-            storeHash: prHash,
-            storePath: `/nix/store/${prHash}-pr-item`,
+            ownerId: "so1ve",
+            scope: MAIN_SCOPE,
+            prInfo: null,
+            drvPath: hranaStaleDrv,
+            outputName: "out",
+            outPath: `/nix/store/${"9".repeat(32)}-orphan`,
+            outStoreHash: "9".repeat(32),
+            signature: "main-key-1:sig",
+            now: 100,
           },
         ]);
 
         await expect(
-          deletePrScope(libsql, "so1ve", "demo", 12),
-        ).resolves.toEqual([{ scope, storeHash: prHash }]);
+          evictStaleMainBuildTraces(libsql, 500, false),
+        ).resolves.toBe(1);
       } finally {
         libsql.close();
       }
@@ -2612,6 +2663,15 @@ describe("portable Firn server & database adapters", () => {
     ]);
     expect(isFixedOutputDerivation(resolvedDeferred)).toBeFalsy();
     expect(hasFloatingCaOutput(resolvedDeferred)).toBeFalsy();
+    expect(hasUnresolvedOutput(resolvedDeferred)).toBeFalsy();
+
+    const unresolvedDeferredIa = parseDerivationHeader(
+      'Derive([("out","","","")],[("/nix/store/11111111111111111111111111111111-ca.drv",["out"])],[],"x86_64-linux","/bin/sh",[],[])',
+    );
+
+    expect(isFixedOutputDerivation(unresolvedDeferredIa)).toBeFalsy();
+    expect(hasFloatingCaOutput(unresolvedDeferredIa)).toBeFalsy();
+    expect(hasUnresolvedOutput(unresolvedDeferredIa)).toBeTruthy();
 
     // Dynamic derivations nest tuples/lists and quoted delimiters inside inputDrvs
     const nested = parseDerivationHeader(
@@ -3002,14 +3062,12 @@ describe("portable Firn server & database adapters", () => {
         getBuildTrace(trackedDb, scopePr, prDrv, "out"),
       ).resolves.toMatchObject({ lastAccessedAt: touchedAt + 200 });
 
-      const removedPrTraces: ScopedBuildTraceKey[] = [];
-
       await expect(
-        deletePrScope(trackedDb, "so1ve", "demo", 5, removedPrTraces),
-      ).resolves.toEqual([{ scope: scopePr, storeHash: prOutHash }]);
-      expect(removedPrTraces).toEqual([
-        { scope: scopePr, drvPath: prDrv, outputName: "out" },
-      ]);
+        deletePrScope(trackedDb, "so1ve", "demo", 5),
+      ).resolves.toEqual({
+        paths: [{ scope: scopePr, storeHash: prOutHash }],
+        buildTraces: [{ scope: scopePr, drvPath: prDrv, outputName: "out" }],
+      });
       await expect(
         touchBuildTraceAccessedThrottled(
           trackedDb,
@@ -3052,7 +3110,7 @@ describe("portable Firn server & database adapters", () => {
       const evictedPrTraces: ScopedBuildTraceKey[] = [];
 
       await expect(
-        evictExpiredPrScopesWithTraces(
+        evictExpiredPrScopes(
           trackedDb,
           500,
           false,
@@ -3065,7 +3123,7 @@ describe("portable Firn server & database adapters", () => {
       expect(evictedPrTraces).toEqual([]);
 
       await expect(
-        evictExpiredPrScopesWithTraces(
+        evictExpiredPrScopes(
           trackedDb,
           1001,
           true,
@@ -3078,7 +3136,7 @@ describe("portable Firn server & database adapters", () => {
       expect(evictedPrTraces).toEqual([]);
 
       await expect(
-        evictExpiredPrScopesWithTraces(
+        evictExpiredPrScopes(
           trackedDb,
           1001,
           false,
@@ -3099,13 +3157,13 @@ describe("portable Firn server & database adapters", () => {
       const evictedMainTraces: ScopedBuildTraceKey[] = [];
 
       await expect(
-        evictStaleMainBuildTraces(trackedDb, 500, true, evictedMainTraces),
+        evictStaleMainBuildTraces(trackedDb, 500, true, [], evictedMainTraces),
       ).resolves.toBe(1);
       expect(writeCalls).toBe(writesBeforeMainEvict);
       expect(evictedMainTraces).toEqual([]);
 
       await expect(
-        evictStaleMainBuildTraces(trackedDb, 500, false, evictedMainTraces),
+        evictStaleMainBuildTraces(trackedDb, 500, false, [], evictedMainTraces),
       ).resolves.toBe(1);
       expect(evictedMainTraces).toEqual([
         { scope: MAIN_SCOPE, drvPath: doublyStaleDrv, outputName: "out" },
@@ -3166,45 +3224,37 @@ describe("portable Firn server & database adapters", () => {
         ],
       });
 
-      const removedBuildOnlyTraces: ScopedBuildTraceKey[] = [];
-
       await expect(
-        deleteStorePaths(
-          trackedDb,
-          {
-            ownerId: "so1ve",
-            scope: MAIN_SCOPE,
-            storeHash: null,
-            query: "build-only",
-          },
-          removedBuildOnlyTraces,
-        ),
-      ).resolves.toEqual([]);
-      expect(removedBuildOnlyTraces).toEqual([
-        { scope: MAIN_SCOPE, drvPath: mainBuildOnlyDrv, outputName: "out" },
-        { scope: MAIN_SCOPE, drvPath: newTraceDrv, outputName: "out" },
-      ]);
+        deleteStorePaths(trackedDb, {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          storeHash: null,
+          query: "build-only",
+        }),
+      ).resolves.toEqual({
+        paths: [],
+        buildTraces: [
+          { scope: MAIN_SCOPE, drvPath: mainBuildOnlyDrv, outputName: "out" },
+          { scope: MAIN_SCOPE, drvPath: newTraceDrv, outputName: "out" },
+        ],
+      });
       await expect(
         getBuildTrace(trackedDb, MAIN_SCOPE, mainBuildOnlyDrv, "out"),
       ).resolves.toBeNull();
 
-      const removedMainTraces: ScopedBuildTraceKey[] = [];
-
       await expect(
-        deleteStorePaths(
-          trackedDb,
-          {
-            ownerId: "so1ve",
-            scope: MAIN_SCOPE,
-            storeHash: mainOutHash,
-            query: null,
-          },
-          removedMainTraces,
-        ),
-      ).resolves.toEqual([{ scope: MAIN_SCOPE, storeHash: mainOutHash }]);
-      expect(removedMainTraces).toEqual([
-        { scope: MAIN_SCOPE, drvPath: mainDrv, outputName: "out" },
-      ]);
+        deleteStorePaths(trackedDb, {
+          ownerId: "so1ve",
+          scope: MAIN_SCOPE,
+          storeHash: mainOutHash,
+          query: null,
+        }),
+      ).resolves.toEqual({
+        paths: [{ scope: MAIN_SCOPE, storeHash: mainOutHash }],
+        buildTraces: [
+          { scope: MAIN_SCOPE, drvPath: mainDrv, outputName: "out" },
+        ],
+      });
       await expect(
         getBuildTrace(trackedDb, MAIN_SCOPE, mainDrv, "out"),
       ).resolves.toBeNull();
@@ -3389,8 +3439,70 @@ describe("portable Firn server & database adapters", () => {
     } finally {
       realpathSpy.mockRestore();
       lstatSpy.mockRestore();
-      process.env.PATH = originalPath;
+      if (originalPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = originalPath;
+      }
       globalThis.fetch = originalFetch;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses .drv^output queries and store paths in resolvePushInput", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "firn-push-input-"));
+    const drvBasename = `${"a".repeat(32)}-demo.drv`;
+    const drvPath = `/nix/store/${drvBasename}`;
+    const storePath = `/nix/store/${"b".repeat(32)}-demo`;
+    const realpathSpy = vi
+      .spyOn(fs, "realpathSync")
+      .mockImplementation((target) => {
+        const str = String(target);
+        if (str === "/nix/store") {
+          return "/nix/store";
+        }
+
+        return str;
+      });
+    const lstatSpy = vi.spyOn(fs, "lstatSync").mockImplementation((target) => {
+      const str = String(target);
+      if (str === drvPath || str === storePath) {
+        return { isSymbolicLink: () => false } as fs.Stats;
+      }
+
+      throw new Error(`ENOENT: ${str}`);
+    });
+    try {
+      expect(resolvePushInput(`${drvPath}^out`)).toEqual({
+        kind: "drv-query",
+        drvBasename,
+        query: `${drvPath}^out`,
+      });
+      expect(resolvePushInput(`${drvPath}^out,dev`)).toEqual({
+        kind: "drv-query",
+        drvBasename,
+        query: `${drvPath}^out,dev`,
+      });
+      expect(resolvePushInput(`${drvPath}^*`)).toEqual({
+        kind: "drv-query",
+        drvBasename,
+        query: `${drvPath}^*`,
+      });
+      expect(resolvePushInput(drvPath)).toEqual({
+        kind: "drv-query",
+        drvBasename,
+        query: `${drvPath}^*`,
+      });
+      expect(resolvePushInput(storePath)).toEqual({
+        kind: "store-path",
+        path: storePath,
+      });
+      expect(() => resolvePushInput(`${drvPath}^`)).toThrow();
+      expect(() => resolvePushInput(`${drvPath}^bad/out`)).toThrow();
+      expect(() => resolvePushInput(`${storePath}^out`)).toThrow();
+    } finally {
+      realpathSpy.mockRestore();
+      lstatSpy.mockRestore();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

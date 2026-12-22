@@ -13,7 +13,7 @@ import {
   countUnreferencedBlobs,
   deleteBlobsIfUnreferenced,
   deleteGcPackageCursor,
-  evictExpiredPrScopesWithTraces,
+  evictExpiredPrScopes,
   evictStaleMainBuildTraces,
   evictStaleMainPaths,
   existingManifestDigests,
@@ -852,7 +852,7 @@ export async function runGc(
 
   if (config.gc.prTtlDays > 0) {
     try {
-      const expiredPr = await evictExpiredPrScopesWithTraces(
+      const expiredPr = await evictExpiredPrScopes(
         db,
         now - config.gc.prTtlDays * SECONDS_PER_DAY,
         dryRun,
@@ -888,6 +888,7 @@ export async function runGc(
           db,
           mainCutoff,
           dryRun,
+          mainPathsResult.removedHashes,
           evictedTraces,
         );
       }

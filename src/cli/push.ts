@@ -11,9 +11,11 @@ import { ClercError, createLogger } from "clerc";
 import {
   parseRetryAfterMs,
   readBody,
+  sleep,
   stripTrailingSlash,
 } from "../shared/format.ts";
 import {
+  buildTraceKeyString,
   drvPathBasename,
   encodeHex,
   formatSha256NixBase32,
@@ -36,6 +38,7 @@ import { formatBytes, formatDurationMs, formatStorePath } from "./format.ts";
 import type { ParsedDerivationHeader } from "./nix/derivation.ts";
 import {
   hasFloatingCaOutput,
+  hasUnresolvedOutput,
   isFixedOutputDerivation,
   parseDerivationHeader,
 } from "./nix/derivation.ts";
@@ -55,28 +58,6 @@ const maxNixStdoutBytes = 64 * 1024 * 1024;
 const killEscalationMs = 5000;
 const retryableStatuses = new Set([408, 429, 500, 502, 503, 504]);
 const storePrefix = "/nix/store/";
-
-const abortReason = (signal: AbortSignal): unknown =>
-  signal.reason ?? new DOMException("This operation was aborted", "AbortError");
-
-function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
-  if (signal?.aborted) {
-    return Promise.reject(abortReason(signal));
-  }
-
-  return new Promise((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout>;
-    function onAbort() {
-      clearTimeout(timer);
-      reject(abortReason(signal!));
-    }
-    timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
 
 const isAbortError = (error: unknown): boolean =>
   error instanceof Error && error.name === "AbortError";
@@ -237,9 +218,6 @@ const ensureStorePathPrefix = (pathOrBasename: string): string =>
     ? pathOrBasename
     : `${storePrefix}${pathOrBasename}`;
 
-const buildTraceKeyString = (drvBasename: string, outputName: string): string =>
-  `${drvBasename}^${outputName}`;
-
 const hasSkippedSignature = (
   signatures: readonly string[],
   skipPrefixes: readonly string[],
@@ -350,6 +328,41 @@ export function resolveInputPath(input: string): string {
   return fs.realpathSync(current);
 }
 
+export type ResolvedPushInput =
+  | { kind: "store-path"; path: string }
+  | { kind: "drv-query"; drvBasename: string; query: string };
+
+export function resolvePushInput(item: string): ResolvedPushInput {
+  const caretIdx = item.lastIndexOf("^");
+  if (caretIdx !== -1 && !fs.existsSync(item)) {
+    const drvPart = item.slice(0, caretIdx);
+    const outputsPart = item.slice(caretIdx + 1);
+    if (outputsPart !== "*") {
+      for (const name of outputsPart.split(",")) {
+        validateOutputName(name);
+      }
+    }
+    const resolvedDrv = resolveInputPath(drvPart);
+
+    return {
+      kind: "drv-query",
+      drvBasename: drvPathBasename(resolvedDrv),
+      query: `${resolvedDrv}^${outputsPart}`,
+    };
+  }
+
+  const resolved = resolveInputPath(item);
+  if (resolved.endsWith(".drv")) {
+    return {
+      kind: "drv-query",
+      drvBasename: drvPathBasename(resolved),
+      query: `${resolved}^*`,
+    };
+  }
+
+  return { kind: "store-path", path: resolved };
+}
+
 async function collectInputs(options: PushOptions): Promise<{
   storePaths: string[];
   drvQueries: string[];
@@ -370,28 +383,12 @@ async function collectInputs(options: PushOptions): Promise<{
   const drvQueries = new Set<string>();
   const explicitDrvBasenames = new Set<string>();
   for (const item of raw) {
-    const caretIdx = item.lastIndexOf("^");
-    if (caretIdx !== -1 && !fs.existsSync(item)) {
-      const drvPart = item.slice(0, caretIdx);
-      const outputsPart = item.slice(caretIdx + 1);
-      if (outputsPart !== "*") {
-        for (const name of outputsPart.split(",")) {
-          validateOutputName(name);
-        }
-      }
-      const resolvedDrv = resolveInputPath(drvPart);
-      explicitDrvBasenames.add(drvPathBasename(resolvedDrv));
-      drvQueries.add(`${resolvedDrv}^${outputsPart}`);
-
-      continue;
-    }
-
-    const resolved = resolveInputPath(item);
-    if (resolved.endsWith(".drv")) {
-      explicitDrvBasenames.add(drvPathBasename(resolved));
-      drvQueries.add(`${resolved}^*`);
+    const resolved = resolvePushInput(item);
+    if (resolved.kind === "drv-query") {
+      explicitDrvBasenames.add(resolved.drvBasename);
+      drvQueries.add(resolved.query);
     } else {
-      storePaths.add(resolved);
+      storePaths.add(resolved.path);
     }
   }
 
@@ -919,6 +916,7 @@ const runNixCommand = (args: readonly string[], label: string) =>
 
 async function queryNixPathInfo(
   paths: readonly string[],
+  recursive = true,
 ): Promise<NixPathInfo[]> {
   if (paths.length === 0) {
     return [];
@@ -931,7 +929,7 @@ async function queryNixPathInfo(
       [
         "path-info",
         "--json",
-        "--recursive",
+        ...(recursive ? ["--recursive"] : []),
         ...paths.slice(i, i + pathInfoBatchSize),
       ],
       "nix path-info",
@@ -1016,33 +1014,6 @@ function addAutoDrvQuery(
   }
 }
 
-function collectClosureFromKnown(
-  rootPath: string,
-  knownInfoByPath: ReadonlyMap<string, NixPathInfo>,
-  existingPaths: ReadonlyMap<string, NixPathInfo>,
-): NixPathInfo[] {
-  const root = knownInfoByPath.get(rootPath);
-  if (!root || existingPaths.has(root.path)) {
-    return [];
-  }
-  const visited = new Set<string>([root.path]);
-  const result: NixPathInfo[] = [root];
-  for (const current of result) {
-    for (const ref of current.references) {
-      const refPath = `${storePrefix}${ref}`;
-      if (!visited.has(refPath) && !existingPaths.has(refPath)) {
-        const dep = knownInfoByPath.get(refPath);
-        if (dep) {
-          visited.add(refPath);
-          result.push(dep);
-        }
-      }
-    }
-  }
-
-  return result;
-}
-
 async function discoverCaArtifacts(
   closure: readonly NixPathInfo[],
   rawClosure: readonly NixPathInfo[],
@@ -1064,7 +1035,7 @@ async function discoverCaArtifacts(
       continue;
     }
     if (
-      (hasFloatingCaOutput(drv) || !drv.hasInputDrvs) &&
+      (hasUnresolvedOutput(drv) || !drv.hasInputDrvs) &&
       !isFixedOutputDerivation(drv)
     ) {
       frontier.push({ item, drv });
@@ -1097,7 +1068,7 @@ async function discoverCaArtifacts(
     parents.add(parentPath);
   }
 
-  // Back-propagate from CA inputs so intermediate resolved deferred-IA outputs are uploaded too
+  // Back-propagate from CA inputs so intermediate resolved CA/deferred-IA outputs required by Nix 2.35 substitution are uploaded too
   function markCaDependent(startPath: string): void {
     const stack = [startPath];
     while (stack.length > 0) {
@@ -1107,19 +1078,7 @@ async function discoverCaArtifacts(
       }
       caDependentPaths.add(currentPath);
       const currentInfo = knownInfoByPath.get(currentPath);
-      if (!currentInfo) {
-        continue;
-      }
-      if (!candidateByPath.has(currentPath)) {
-        for (const dep of collectClosureFromKnown(
-          currentPath,
-          knownInfoByPath,
-          candidateByPath,
-        )) {
-          candidateByPath.set(dep.path, dep);
-        }
-      }
-      if (currentInfo.deriver) {
+      if (currentInfo?.deriver) {
         const currentDrv = readDeriver(currentInfo.deriver);
         if (isCaDerivationOutput(currentInfo, currentDrv)) {
           addAutoDrvQuery(
@@ -1176,7 +1135,8 @@ async function discoverCaArtifacts(
       return !knownInfoByPath.has(src) && fs.existsSync(src);
     });
     if (unseenExisting.length > 0) {
-      for (const info of await queryNixPathInfo(unseenExisting)) {
+      // Non-recursive lookup avoids pulling full closures of ordinary IA build tools
+      for (const info of await queryNixPathInfo(unseenExisting, false)) {
         knownInfoByPath.set(info.path, info);
       }
     }
@@ -1201,6 +1161,21 @@ async function discoverCaArtifacts(
       }
     }
     frontier = nextFrontier;
+  }
+
+  const extraRoots = [...caDependentPaths].filter(
+    (storePath) => !candidateByPath.has(storePath),
+  );
+  if (extraRoots.length > 0) {
+    for (const dep of await queryNixPathInfo(extraRoots)) {
+      candidateByPath.set(dep.path, dep);
+      if (dep.deriver) {
+        const depDrv = readDeriver(dep.deriver);
+        if (isCaDerivationOutput(dep, depDrv)) {
+          addAutoDrvQuery(autoDrvQueries, dep.deriver, explicitDrvBasenames);
+        }
+      }
+    }
   }
 
   const { traces } = await queryBuildTracesBatch(

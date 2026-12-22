@@ -1,5 +1,8 @@
 import { MAIN_SCOPE, prScope } from "../shared/format.ts";
-import { storePathBasename } from "../shared/nix-format.ts";
+import {
+  buildTraceKeyString,
+  storePathBasename,
+} from "../shared/nix-format.ts";
 import type {
   BlockedBlob,
   BuildTraceKey,
@@ -226,11 +229,6 @@ export async function existingStoreHashes(
 
   return present;
 }
-
-export const buildTraceKeyString = (
-  drvPath: string,
-  outputName: string,
-): string => `${drvPath}^${outputName}`;
 
 export async function existingBuildTraces(
   db: SqlDatabase,
@@ -632,15 +630,18 @@ export const touchBuildTraceAccessedThrottled = (
     touchThrottleSeconds,
   );
 
+export interface DeletedEntries {
+  paths: StorePathKey[];
+  buildTraces: ScopedBuildTraceKey[];
+}
+
 export async function deletePrScope(
   db: SqlDatabase,
   ownerId: string,
   repo: string,
   prNumber: number,
-  removedTracesOut?: ScopedBuildTraceKey[],
-): Promise<StorePathKey[]> {
+): Promise<DeletedEntries> {
   const scope = prScope(ownerId, repo, prNumber);
-  const wantTraceRows = removedTracesOut !== undefined;
   const [pathsRes, tracesRes] = await db.batch([
     {
       sql: "DELETE FROM store_paths WHERE scope = ?1 RETURNING scope, store_hash AS storeHash",
@@ -648,25 +649,24 @@ export async function deletePrScope(
       wantRows: true,
     },
     {
-      sql: `DELETE FROM build_traces WHERE scope = ?1${wantTraceRows ? " RETURNING scope, drv_path AS drvPath, output_name AS outputName" : ""}`,
+      sql: "DELETE FROM build_traces WHERE scope = ?1 RETURNING scope, drv_path AS drvPath, output_name AS outputName",
       params: [scope],
-      wantRows: wantTraceRows,
+      wantRows: true,
     },
     {
       sql: "DELETE FROM pr_scopes WHERE owner_id = ?1 AND repo = ?2 AND pr_number = ?3",
       params: [ownerId, repo, prNumber],
     },
   ]);
-  if (removedTracesOut && tracesRes?.rows?.length) {
-    removedTracesOut.push(
-      ...(tracesRes.rows as unknown as ScopedBuildTraceKey[]),
-    );
-  }
 
-  return (pathsRes?.rows as StorePathKey[] | undefined) ?? [];
+  return {
+    paths: (pathsRes?.rows as unknown as StorePathKey[] | undefined) ?? [],
+    buildTraces:
+      (tracesRes?.rows as unknown as ScopedBuildTraceKey[] | undefined) ?? [],
+  };
 }
 
-export async function evictExpiredPrScopesWithTraces(
+export async function evictExpiredPrScopes(
   db: SqlDatabase,
   cutoffTs: number,
   dryRun: boolean,
@@ -729,28 +729,52 @@ export async function evictExpiredPrScopesWithTraces(
   };
 }
 
-export async function evictExpiredPrScopes(
-  db: SqlDatabase,
-  cutoffTs: number,
-  dryRun: boolean,
-  evictedOut?: StorePathKey[],
-): Promise<number> {
-  const { pathsRemoved } = await evictExpiredPrScopesWithTraces(
-    db,
-    cutoffTs,
-    dryRun,
-    evictedOut,
-  );
-
-  return pathsRemoved;
-}
-
 export async function evictStaleMainBuildTraces(
   db: SqlDatabase,
   cutoffTs: number,
   dryRun: boolean,
+  evictedMainHashes: readonly string[] = [],
   evictedTracesOut?: ScopedBuildTraceKey[],
 ): Promise<number> {
+  let removed = 0;
+  const wantRows = evictedTracesOut !== undefined;
+
+  // Delete traces whose main store path was just evicted so no dangling .doi remains
+  if (evictedMainHashes.length > 0) {
+    const uniqueHashes = [...new Set(evictedMainHashes)];
+    if (dryRun) {
+      for (const hashChunk of chunks(uniqueHashes, bindChunk(db))) {
+        const row = await db.first<{ count: number }>(
+          `SELECT COUNT(*) AS count FROM build_traces
+           WHERE scope = 'main' AND out_store_hash IN (${placeholders(hashChunk.length)})`,
+          hashChunk,
+        );
+        removed += row?.count ?? 0;
+      }
+    } else {
+      const statements: SqlStatement[] = chunks(
+        uniqueHashes,
+        bindChunk(db),
+      ).map((hashChunk) => ({
+        sql: `DELETE FROM build_traces
+              WHERE scope = 'main' AND out_store_hash IN (${placeholders(hashChunk.length)})
+              RETURNING ${wantRows ? "scope, drv_path AS drvPath, output_name AS outputName" : "1"}`,
+        params: hashChunk,
+        wantRows,
+      }));
+      for (const batch of chunks(statements)) {
+        for (const res of await db.batch(batch)) {
+          removed += res.changes;
+          if (evictedTracesOut && res.rows?.length) {
+            evictedTracesOut.push(
+              ...(res.rows as unknown as ScopedBuildTraceKey[]),
+            );
+          }
+        }
+      }
+    }
+  }
+
   const staleCondition = `scope = 'main' AND last_accessed_at < ?1
     AND NOT EXISTS (
       SELECT 1 FROM store_paths sp
@@ -761,7 +785,7 @@ export async function evictStaleMainBuildTraces(
     [cutoffTs],
   );
   if (!hasStale) {
-    return 0;
+    return removed;
   }
 
   if (dryRun) {
@@ -770,31 +794,55 @@ export async function evictStaleMainBuildTraces(
       [cutoffTs],
     );
 
-    return row?.count ?? 0;
+    return removed + (row?.count ?? 0);
   }
 
-  if (evictedTracesOut) {
-    const rows = await db.all<ScopedBuildTraceKey>(
-      `DELETE FROM build_traces WHERE ${staleCondition}
-       RETURNING scope, drv_path AS drvPath, output_name AS outputName`,
-      [cutoffTs],
+  const deleteChunkSize = Math.max(1, bindChunk(db) - 1);
+  let lastId = 0;
+  for (;;) {
+    const page = await db.all<{ id: number }>(
+      `SELECT id FROM build_traces
+       WHERE ${staleCondition} AND id > ?2
+       ORDER BY id
+       LIMIT ?3`,
+      [cutoffTs, lastId, EVICT_PAGE_SIZE],
     );
-    evictedTracesOut.push(...rows);
-
-    return rows.length;
+    if (page.length === 0) {
+      break;
+    }
+    const pageIds = page.map((row) => row.id);
+    const statements: SqlStatement[] = chunks(pageIds, deleteChunkSize).map(
+      (idChunk) => ({
+        sql: `DELETE FROM build_traces
+              WHERE ${staleCondition} AND id IN (${placeholders(idChunk.length, 2)})
+              RETURNING ${wantRows ? "scope, drv_path AS drvPath, output_name AS outputName" : "1"}`,
+        params: [cutoffTs, ...idChunk],
+        wantRows,
+      }),
+    );
+    for (const batch of chunks(statements)) {
+      for (const res of await db.batch(batch)) {
+        removed += res.changes;
+        if (evictedTracesOut && res.rows?.length) {
+          evictedTracesOut.push(
+            ...(res.rows as unknown as ScopedBuildTraceKey[]),
+          );
+        }
+      }
+    }
+    if (page.length < EVICT_PAGE_SIZE) {
+      break;
+    }
+    lastId = page.at(-1)!.id;
   }
 
-  return (
-    await db.run(
-      `DELETE FROM build_traces WHERE ${staleCondition} RETURNING 1`,
-      [cutoffTs],
-    )
-  ).changes;
+  return removed;
 }
 
 export interface EvictMainPathsResult {
   removed: number;
   aborted: boolean;
+  removedHashes: string[];
 }
 
 export async function evictStaleMainPaths(
@@ -808,7 +856,7 @@ export async function evictStaleMainPaths(
     [cutoffTs],
   );
   if (!hasStale) {
-    return { removed: 0, aborted: false };
+    return { removed: 0, aborted: false, removedHashes: [] };
   }
 
   const epochRow = await db.first<{ commitEpoch: number }>(
@@ -922,10 +970,12 @@ export async function evictStaleMainPaths(
   }
 
   const victimIds: number[] = [];
+  const victimHashes: string[] = [];
   const refreshedByTs = new Map<number, number[]>();
   for (const [i, node] of nodes.entries()) {
     if (visited[i] === 0) {
       victimIds.push(node.id);
+      victimHashes.push(node.basename.slice(0, 32));
     } else if (
       node.lastAccessedAt < cutoffTs &&
       effectiveTs[i] > node.lastAccessedAt
@@ -940,19 +990,22 @@ export async function evictStaleMainPaths(
   }
 
   if (dryRun || (victimIds.length === 0 && refreshedByTs.size === 0)) {
-    return { removed: victimIds.length, aborted: false };
+    return {
+      removed: victimIds.length,
+      aborted: false,
+      removedHashes: dryRun ? victimHashes : [],
+    };
   }
 
-  const wantRows = evictedOut !== undefined;
   const deleteStatements: SqlStatement[] = chunks(victimIds, bindChunk(db)).map(
     (chunk) => ({
       sql: `DELETE FROM store_paths
             WHERE id IN (${placeholders(chunk.length)})
               AND last_accessed_at < ?${chunk.length + 1}
               AND (SELECT commit_epoch FROM cache_stats WHERE id = 1) = ?${chunk.length + 2}
-            RETURNING ${wantRows ? "scope, store_hash AS storeHash" : "1"}`,
+            RETURNING scope, store_hash AS storeHash`,
       params: [...chunk, cutoffTs, commitEpoch],
-      wantRows,
+      wantRows: true,
     }),
   );
   const refreshStatements: SqlStatement[] = [];
@@ -966,12 +1019,19 @@ export async function evictStaleMainPaths(
   }
 
   let removed = 0;
+  const removedHashes: string[] = [];
   for (const batch of chunks(deleteStatements)) {
     const results = await db.batch(batch);
     for (const res of results) {
       removed += res.changes;
-      if (evictedOut && res.rows?.length) {
-        evictedOut.push(...(res.rows as unknown as StorePathKey[]));
+      if (res.rows?.length) {
+        const deletedKeys = res.rows as unknown as StorePathKey[];
+        for (const key of deletedKeys) {
+          removedHashes.push(key.storeHash);
+        }
+        if (evictedOut) {
+          evictedOut.push(...deletedKeys);
+        }
       }
     }
   }
@@ -987,7 +1047,7 @@ export async function evictStaleMainPaths(
     aborted = (afterEpoch?.commitEpoch ?? 0) !== commitEpoch;
   }
 
-  return { removed, aborted };
+  return { removed, aborted, removedHashes };
 }
 
 export async function countUnreferencedBlobs(
@@ -1417,8 +1477,7 @@ export async function deleteStorePaths(
     storeHash: string | null;
     query: string | null;
   },
-  removedTracesOut?: ScopedBuildTraceKey[],
-): Promise<StorePathKey[]> {
+): Promise<DeletedEntries> {
   const { where: pathWhere, params: pathParams } = buildWhere([
     ["blob_id IN (SELECT id FROM blobs WHERE owner_id = ?)", filters.ownerId],
     ["scope = ?", filters.scope],
@@ -1431,7 +1490,6 @@ export async function deleteStorePaths(
     ["out_store_hash = ?", filters.storeHash],
     ["INSTR(LOWER(out_path), LOWER(?)) > 0", filters.query],
   ]);
-  const wantTraceRows = removedTracesOut !== undefined;
   const [pathsRes, tracesRes] = await db.batch([
     {
       sql: `DELETE FROM store_paths ${pathWhere} RETURNING scope, store_hash AS storeHash`,
@@ -1439,18 +1497,17 @@ export async function deleteStorePaths(
       wantRows: true,
     },
     {
-      sql: `DELETE FROM build_traces ${traceWhere}${wantTraceRows ? " RETURNING scope, drv_path AS drvPath, output_name AS outputName" : ""}`,
+      sql: `DELETE FROM build_traces ${traceWhere} RETURNING scope, drv_path AS drvPath, output_name AS outputName`,
       params: traceParams,
-      wantRows: wantTraceRows,
+      wantRows: true,
     },
   ]);
-  if (removedTracesOut && tracesRes?.rows?.length) {
-    removedTracesOut.push(
-      ...(tracesRes.rows as unknown as ScopedBuildTraceKey[]),
-    );
-  }
 
-  return (pathsRes?.rows as StorePathKey[] | undefined) ?? [];
+  return {
+    paths: (pathsRes?.rows as unknown as StorePathKey[] | undefined) ?? [],
+    buildTraces:
+      (tracesRes?.rows as unknown as ScopedBuildTraceKey[] | undefined) ?? [],
+  };
 }
 
 export async function listPrScopes(

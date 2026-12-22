@@ -168,5 +168,11 @@ export function parseDerivationHeader(raw: string): ParsedDerivationHeader {
 export const isFixedOutputDerivation = (drv: ParsedDerivationHeader): boolean =>
   drv.outputs.length > 0 && drv.outputs.some((output) => output.hash !== "");
 
-export const hasFloatingCaOutput = (drv: ParsedDerivationHeader): boolean =>
+export const hasUnresolvedOutput = (drv: ParsedDerivationHeader): boolean =>
   drv.outputs.some((output) => output.path === "" && output.hash === "");
+
+export const hasFloatingCaOutput = (drv: ParsedDerivationHeader): boolean =>
+  drv.outputs.some(
+    (output) =>
+      output.path === "" && output.hashAlgo !== "" && output.hash === "",
+  );
